@@ -58,9 +58,11 @@ function overlap(a: Rect, b: Rect): boolean { return a.x<b.x+b.w && a.x+a.w>b.x 
 // directly. The big pixel wordmark (title, GAME OVER, MISSION COMPLETE) is a
 // separate hand-authored bitmap font (FONT5X7/drawPixelText) and doesn't use
 // this at all, so it's unaffected by changing it here. Weight is 400 (only
-// weight loaded) - none of these `ctx.font` calls prefix "bold" any more, so
-// the canvas doesn't synthetically embolden a weight that isn't loaded.
-const FONT = "'Pixelify Sans', sans-serif";
+// weight that exists) - none of these `ctx.font` calls prefix "bold" any
+// more, so the canvas doesn't synthetically embolden a weight that isn't
+// there. "Public Pixel" by GGBotNet (CC0) - self-hosted, see the @font-face
+// in index.html; not a Google Fonts link.
+const FONT = "'Public Pixel', monospace";
 const MAX_LIVES = 5;
 const SPEED = 1.5;      // global gameplay speed multiplier (1 = original pace)
 const MAX_SCORE = 640;                          // 49 grunts x10 + boss 30 hits x5
