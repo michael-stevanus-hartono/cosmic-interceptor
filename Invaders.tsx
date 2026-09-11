@@ -354,21 +354,19 @@ interface ResultOpts {
 // Where the YES/NO options landed, so touches can be hit-tested against them.
 type EndButtons = { yes: Rect; no: Rect };
 
-// Centered "LABEL  value" row: dim label, bright value, so the eye lands on
-// the number. Returns the y below the row so callers can stack.
+// Centered "LABEL  value" row, both halves the same size and color so
+// neither reads as secondary. Returns the y below the row so callers can stack.
 function drawStatRow(ctx: CanvasRenderingContext2D, label: string, value: string, cx: number, y: number, sc: number): number {
-  const lpx = Math.round(11*sc), vpx = Math.round(17*sc);
+  const px = Math.round(17*sc);
   ctx.textBaseline="top"; ctx.textAlign="left";
-  ctx.font=`${lpx}px ${FONT}`;
+  ctx.font=`${px}px ${FONT}`;
   const lw = ctx.measureText(label).width;
-  ctx.font=`${vpx}px ${FONT}`;
   const vw = ctx.measureText(value).width;
   const gap = 10*sc, x0 = cx - (lw + gap + vw)/2;
-  ctx.font=`${lpx}px ${FONT}`;   ctx.fillStyle="#5a6b88";
-  ctx.fillText(label, x0, y + (vpx-lpx)*0.65);          // baseline-align to the value
-  ctx.font=`${vpx}px ${FONT}`;   ctx.fillStyle="#ffffff";
+  ctx.fillStyle="#ffffff";
+  ctx.fillText(label, x0, y);
   ctx.fillText(value, x0 + lw + gap, y);
-  return y + vpx;
+  return y + px;
 }
 
 function drawResultScreen(ctx: CanvasRenderingContext2D, W: number, H: number, sc: number, _t: number, stars: Star[], mobile: boolean, o: ResultOpts): EndButtons {
@@ -927,14 +925,15 @@ function drawMothership(ctx: CanvasRenderingContext2D, x: number, y: number, hp:
 // at y=150*sc pushed it hard against the screen edge and straight through the
 // HUD's wave label. Screen-pinned it can neither clip nor collide, and it stops
 // jittering as the boss drifts.
-// Two stacked segments, not one continuous bar: the top segment is the first
-// half of HP (side-cannons only, damageable) and drains first; the bottom
-// segment holds full/untouched until the top empties, then drains for the
-// rest of the fight (overdrive - beam, fires alongside the cannons). Reads
-// as two distinct "lives" for the boss rather than one gradient.
+// One outer frame holding two stacked rows, not two separately-bordered bars
+// with a gap - the top row is the first half of HP (side-cannons only,
+// damageable) and drains first; the bottom row holds full/untouched until the
+// top empties, then drains for the rest of the fight (overdrive - beam, fires
+// alongside the cannons). A thin divider (not a second border) keeps the two
+// rows readable as distinct "lives" without it reading as two separate bars.
 function drawBossBar(ctx: CanvasRenderingContext2D, W: number, hp: number, maxHp: number, sc: number, immune: boolean): void {
-  const barW = Math.min(200*sc, W*0.5), barH = 7*sc, gap = 3*sc;
-  const x0 = W/2 - barW/2, bar1Top = 22*sc, bar2Top = bar1Top + barH + gap;
+  const barW = Math.min(200*sc, W*0.5), rowH = 7*sc, barH = rowH*2;
+  const x0 = W/2 - barW/2, barTop = 22*sc, row2Top = barTop + rowH;
   const half = maxHp/2;
   const f1 = Math.max(0, Math.min(1, (hp-half)/half));   // 100% -> 50%
   const f2 = Math.max(0, Math.min(1, hp/half));           // 50% -> 0% (pinned full above 50%)
@@ -945,18 +944,20 @@ function drawBossBar(ctx: CanvasRenderingContext2D, W: number, hp: number, maxHp
   // the group gets a dark backing to stay legible over whatever is behind it.
   const padX = 10*sc, padY = 5*sc;
   const panelW = Math.max(barW, ctx.measureText("FINAL BOSS").width) + padX*2;
-  const panelBottom = bar2Top + barH;
+  const panelBottom = barTop + barH;
   ctx.fillStyle = "rgba(5,10,26,0.72)";
   ctx.fillRect(W/2 - panelW/2, 8*sc - padY, panelW, panelBottom - 8*sc + padY*2);
   ctx.fillStyle="#caa24a";
   ctx.fillText("FINAL BOSS", W/2, 8*sc);
 
-  ctx.fillStyle="#23232c"; ctx.fillRect(x0, bar1Top, barW, barH); ctx.fillRect(x0, bar2Top, barW, barH);
-  ctx.fillStyle="#a23cdb"; ctx.fillRect(x0, bar1Top, barW*f1, barH);
+  ctx.fillStyle="#23232c"; ctx.fillRect(x0, barTop, barW, barH);
+  ctx.fillStyle="#a23cdb"; ctx.fillRect(x0, barTop, barW*f1, rowH);
   ctx.fillStyle = immune ? "#c9d3e6" : (f2>0.4 ? "#ff7a2b" : "#ff2e4d");
-  ctx.fillRect(x0, bar2Top, barW*f2, barH);
-  ctx.strokeStyle="rgba(255,255,255,0.7)"; ctx.lineWidth=1;
-  ctx.strokeRect(x0, bar1Top, barW, barH); ctx.strokeRect(x0, bar2Top, barW, barH);
+  ctx.fillRect(x0, row2Top, barW*f2, rowH);
+  ctx.strokeStyle="rgba(255,255,255,0.35)"; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(x0, row2Top); ctx.lineTo(x0+barW, row2Top); ctx.stroke();
+  ctx.strokeStyle="rgba(255,255,255,0.7)";
+  ctx.strokeRect(x0, barTop, barW, barH);
   ctx.restore();
 }
 
@@ -1057,7 +1058,7 @@ function initGame(W: number, H: number, mobile: boolean): GameState {
     player:{ x:W/2, y:playerY, w:28*sc, h:28*sc, vx:0, hitT:0 },
     bullets:[], enemyBullets:[],
     enemies:makeWave(1,W,H,sc,mobile),
-    mothership:{ x:W/2, y: 150*sc, w:BOSS_COLS*BOSS_PX(sc), h:BOSS_ROWS*BOSS_PX(sc), hp:30, maxHp:30, vx:1.5*sc*SPEED, sideCD:0, coreCD:Math.floor(rand(5,7)*60), chargeT:0, beamT:0, immuneT:0 },
+    mothership:{ x:W/2, y: 170*sc, w:BOSS_COLS*BOSS_PX(sc), h:BOSS_ROWS*BOSS_PX(sc), hp:30, maxHp:30, vx:1.5*sc*SPEED, sideCD:0, coreCD:Math.floor(rand(5,7)*60), chargeT:0, beamT:0, immuneT:0 },
     phase:"title", wave:1, score:0, lives:MAX_LIVES, enemyDir:1,
     fireCD:0, enemyFireCD:60, bossFireCD:90,
     introT: START_TOTAL_FRAMES,
@@ -1093,7 +1094,7 @@ function rescale(s: GameState, W: number, H: number, mobile: boolean): void {
 
   const m = s.mothership;
   m.x = Math.max(0, Math.min(W, m.x*rx));
-  m.y = 150*sc;
+  m.y = 170*sc;
   m.w = BOSS_COLS*BOSS_PX(sc); m.h = BOSS_ROWS*BOSS_PX(sc);
   m.vx = (m.vx < 0 ? -1 : 1) * 1.5*sc*SPEED;
 
