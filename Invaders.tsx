@@ -1,47 +1,79 @@
 import { useEffect, useRef, useState, useCallback, type CSSProperties } from "react";
 
 // ── Types ──
-type Dims = { W: number; H: number; mobile: boolean };
+type Dims = { W: number; H: number; mobile: boolean; touch: boolean; dpr: number; bw: number; bh: number };
 type Rect = { x: number; y: number; w: number; h: number };
 type Sprite = { palette: Record<number, string>; grid: number[][] };
 type Phase = "title" | "waves" | "boss" | "dead" | "won";
 type Nozzle = { cells: number[]; top: number };
+type Kind = "grunt" | "diver" | "gunship";
 
-interface Player { x: number; y: number; w: number; h: number; vx: number; hitT: number; }
-interface Bullet { x: number; y: number; w: number; h: number; }
-interface EnemyBullet { x: number; y: number; vx?: number; vy?: number; r?: number; color?: string; big?: boolean; }
-interface Enemy { x: number; y: number; w: number; h: number; alive: boolean; homeX?: number; phase?: number; }
-interface Mothership { x: number; y: number; w: number; h: number; hp: number; maxHp: number; vx: number; sideCD: number; coreCD: number; chargeT: number; beamT: number; immuneT: number; }
+interface Player { x: number; y: number; w: number; vx: number; hitT: number; }
+interface Bullet { x: number; y: number; }
+interface EnemyBullet { x: number; y: number; vx: number; vy: number; color: string; }
+interface Enemy {
+  kind: Kind; x: number; y: number; alive: boolean; hp: number;
+  col: number; row: number;    // place in the formation: columns from its centre, units below its top
+  orbit: number | null;        // or a place on the ring, as a starting angle
+  mode: "form" | "dive" | "return";
+  vx: number; vy: number;      // only used while diving
+  cd: number;                  // frames until its own next shot (gunships, and divers mid-dive)
+  flashT: number;              // frames of white left after a hit that didn't kill it
+}
+interface Formation {
+  x: number; y: number;        // centre column and top row, px
+  top: number; depth: number;  // where the top row starts, and how far below it the lowest enemy hangs
+  gap: number; unit: number;   // px between columns, and px per unit of height
+  dir: number; t: number;
+  regroupT: number;            // >0 = pulling back up after a breach
+}
+interface Mothership { x: number; y: number; dir: number; hp: number; maxHp: number; sideCD: number; coreCD: number; chargeT: number; beamT: number; immuneT: number; }
 interface Particle { x: number; y: number; vx: number; vy: number; life: number; color: string; size: number; }
+interface Popup { x: number; y: number; text: string; life: number; }
 interface Star { x: number; y: number; size: number; b: number; }
 
 interface GameState {
-  t: number; sc: number; mobile: boolean;
+  t: number; sc: number; pace: number; mobile: boolean;
   W: number; H: number;      // the box this state was laid out for; rescale() uses it
   player: Player;
   bullets: Bullet[]; enemyBullets: EnemyBullet[];
-  enemies: Enemy[];
+  enemies: Enemy[]; form: Formation;
   mothership: Mothership;
-  phase: Phase; wave: number; score: number; lives: number; enemyDir: number;
-  fireCD: number; enemyFireCD: number; bossFireCD: number;
+  phase: Phase; wave: number; lives: number;
+  score: number;
+  streak: number;      // scoring hits since the last lost heart; drives the multiplier
+  runT: number;        // frames of actual fighting (no intros), for the speed bonus
+  livesBonus: number; speedBonus: number; newBest: boolean;   // filled in when the run ends
+  fireCD: number; enemyFireCD: number; diveCD: number;
   introT: number;
-  particles: Particle[];
+  particles: Particle[]; popups: Popup[];
   stars: Star[];
-  waveMsg: number;
-  overStart: number;   // ms timestamp the run ended; 0 until then
+  alert: string; alertT: number;   // HUD warning and the frames it has left
+  overT: number;       // frames the end screen has been up
   endSel: number;      // end-screen selection: 0 = YES (default), 1 = NO
   startSeed: number;   // reshuffles the "GAME START" block-dissolve each run
+  deathT: number;      // 0 = ship alive; >0 = frames into its explosion
   bossDeathT: number;  // 0 = boss alive/not yet destroyed; >0 = frames into the death sequence
 }
 
 // Set to false to resume normal play. true = freeze gameplay + show wave/boss preview switcher.
 const VISUAL_PAUSE = false;   // set true to use the wave/boss preview switcher
 
+// Past 3 device pixels per CSS pixel the extra detail can't be seen, only paid for.
+const MAX_DPR = 3;
+
 // Classify from the measured box, not from `window`: the game may be embedded
 // in an iframe far smaller than the window it lives in.
-function dimsFor(W: number, H: number): Dims {
+function dimsFor(w: number, h: number): Dims {
+  const W = Math.round(w), H = Math.round(h);
   const mobile = W < 600 || ('ontouchstart' in window && W < H);
-  return { W, H, mobile };
+  // A phone held sideways isn't `mobile` (that means the tall layout), but it
+  // still has no Enter key and still needs finger-sized buttons.
+  const touch = mobile || window.matchMedia("(pointer: coarse)").matches;
+  const dpr = Math.min(MAX_DPR, window.devicePixelRatio || 1);
+  // bw/bh: the canvas's real pixel size, from the UNROUNDED box. One pixel off
+  // and the browser resamples the whole picture to fit, which blurs it.
+  return { W, H, mobile, touch, dpr, bw: Math.round(w*dpr), bh: Math.round(h*dpr) };
 }
 
 // Only used for the very first paint, before the container has been measured.
@@ -52,21 +84,61 @@ function initialDims(): Dims {
 function rand(a: number, b: number): number { return Math.random()*(b-a)+a; }
 function overlap(a: Rect, b: Rect): boolean { return a.x<b.x+b.w && a.x+a.w>b.x && a.y<b.y+b.h && a.y+a.h>b.y; }
 
-// ── HUD styling ──
-// Regular UI text (score, wave label, GET READY/GAME START, prompts, YES/NO,
-// restarting countdown, boss bar label) - everywhere `ctx.font` is set
-// directly. The big pixel wordmark (title, GAME OVER, MISSION COMPLETE) is a
-// separate hand-authored bitmap font (FONT5X7/drawPixelText) and doesn't use
-// this at all, so it's unaffected by changing it here. Weight is 400 (only
-// weight that exists) - none of these `ctx.font` calls prefix "bold" any
-// more, so the canvas doesn't synthetically embolden a weight that isn't
-// there. "Public Pixel" by GGBotNet (CC0) - self-hosted, see the @font-face
-// in index.html; not a Google Fonts link.
-const FONT = "'Public Pixel', monospace";
+const LABEL = "#8aa0c8";   // quiet text: HUD labels, the title prompt, the countdown
 const MAX_LIVES = 5;
 const SPEED = 1.5;      // global gameplay speed multiplier (1 = original pace)
-const MAX_SCORE = 640;                          // 49 grunts x10 + boss 30 hits x5
-const SCORE_DIGITS = String(MAX_SCORE).length;  // 3 -> displays as 000
+
+// ── Waves ──
+// Formations are written as text, one character per HALF column so rows can sit
+// staggered: G = grunt, D = diver, S = gunship, anything else = empty. A wave
+// has the same enemies on every screen size, so it's worth the same score too.
+const COL_GAP = 62;                       // units between columns; squeezed if the window is narrower
+interface WaveSpec {
+  rows: string[]; rowGap: number;         // the block, and the units between its rows
+  ring?: { kinds: string; rx: number; ry: number; spin: number };   // enemies circling the block (radii in units, spin in radians per frame)
+  march: number;                          // sideways speed
+  sinkSecs: number;                       // seconds until the lowest enemy reaches your line if you never fire
+  fireCD: number;                         // frames between shots from the formation
+  diveCD: number;                         // frames between dives, 0 = nobody dives
+}
+const WAVES: WaveSpec[] = [
+  // 1 - the block.
+  { rows: ["G.G.G.G.G",
+           "G.G.G.G.G"], rowGap:52, march:1.05, sinkSecs:12.4, fireCD:55, diveCD:0 },
+  // 2 - the wedge: an arrowhead with divers on its back row.
+  { rows: ["D.D.G.D.D",
+           ".G.G.G.G.",
+           "..G.G.G..",
+           "...G.G...",
+           "....G...."], rowGap:36, march:1.0, sinkSecs:18, fireCD:42, diveCD:75 },
+  // 3 - the escort: a ring of fighters circling two gunships.
+  { rows: ["S.S"], rowGap:0, ring:{ kinds:"GGDGGDGGDGGD", rx:124, ry:62, spin:0.011 },
+    march:0.8, sinkSecs:20, fireCD:48, diveCD:90 },
+];
+const WAVE_INTRO = 90, BOSS_INTRO = 120;  // "GET READY" length, frames
+const REGROUP = 45;                       // frames the formation spends pulling back after a breach
+const DIVE_VX = 2.2, DIVE_VY = 3.2;       // top diving speed, sideways / down
+const DIVE_COMMIT = 110;                  // stops steering this far above your line, so a late sidestep works
+const GUNSHIP_CD = 180, FAN = 70;         // frames between a gunship's three-way fans, and how far apart the shots land
+// Its guns, in units from its centre: one under each lower pod, one under the core.
+const GUNSHIP_GUNS = [{ dx:-14, dy:17, off:-FAN }, { dx:0, dy:10, off:0 }, { dx:14, dy:17, off:FAN }];
+
+// ── Scoring ──
+// What you shoot sets the points; the streak multiplies them.
+const STREAK_STEP = 5, STREAK_MAX = 4;    // +1x per 5 hits without losing a heart, up to 4x
+const DIVE_BONUS = 2;                     // shooting an enemy out of its dive pays double
+const BOSS_HIT = 5;
+const BOSS_KILL = 500;                    // flat: at 4x it would dwarf the rest of the run
+const LIFE_BONUS = 100;                   // win only: per heart left
+const PAR_SECS = 60, SPEED_BONUS = 10;    // win only: per second of fighting under a minute
+const SCORE_DIGITS = 4;                   // a flawless run lands around 4000
+const BEST_KEY = "cosmic-interceptor.best";
+const multiplier = (streak: number): number => Math.min(STREAK_MAX, 1 + Math.floor(streak/STREAK_STEP));
+
+// Storage can be blocked (private windows, sandboxed iframes); the best score
+// then simply lasts until the page is closed.
+function loadBest(): number { try { return Number(localStorage.getItem(BEST_KEY)) || 0; } catch { return 0; } }
+function saveBest(n: number): void { try { localStorage.setItem(BEST_KEY, String(n)); } catch { /* blocked */ } }
 
 // The very first wave's intro: the title dissolves out / HUD dissolves in
 // over START_DISSOLVE_FRAMES, "GAME START" blinking 3x in the title screen
@@ -85,6 +157,16 @@ const MUTE_BTN = 30;   // speaker button size (CSS px at sc=1); the score HUD sh
 function scaleFor(W: number, H: number, mobile: boolean): number {
   return mobile ? (W/360)*0.85 : Math.min(W/900, H/560);
 }
+// Whatever flies up or down the screen is paced by its height instead. A phone
+// is far taller for its width than a desktop window, so pacing by `sc` gave it
+// twice as long to see a shot coming and nearly three times as long before a
+// wave arrived: two different games.
+function paceFor(H: number): number {
+  return H/560;
+}
+// Sideways, enemies slow down in the tall layout: on a narrow field they turn
+// around so often that whatever follows them walks back into its own dodges.
+const driftFor = (mobile: boolean): number => mobile ? 0.6 : 1;
 // Speaker button box, vertically centered against the two-line score block.
 function muteBox(sc: number): { size: number; left: number; top: number } {
   const size = Math.round(MUTE_BTN * Math.min(1.6, Math.max(0.85, sc)));
@@ -115,10 +197,9 @@ function gameplayShipY(H: number, sc: number, mobile: boolean): number {
 }
 // Reveals `draw`'s output through a grid of randomly-timed square blocks
 // instead of all at once - the HUD's half of the "GAME START" transition.
-// Unlike the wordmark dissolve, the HUD isn't drawn from a cell grid (score
-// is a normal font string, lives are heart sprites), so this clips to a
-// generic block mask around the real draw call rather than reimplementing
-// each glyph - same random-reveal read, whatever content is underneath.
+// Unlike the wordmark, the HUD isn't one grid of cells (text, pips, hearts and
+// a boss bar), so this clips to a generic block mask around the real draw call
+// - same random-reveal read, whatever content is underneath.
 function drawBlockReveal(ctx: CanvasRenderingContext2D, W: number, regionH: number, sc: number, seed: number, progress: number, draw: () => void): void {
   if(progress <= 0) return;
   if(progress >= 1){ draw(); return; }
@@ -137,6 +218,123 @@ function drawBlockReveal(ctx: CanvasRenderingContext2D, W: number, regionH: numb
   draw();
   ctx.restore();
 }
+// ── Device pixels ─────────────────────────────────────────────────────────
+// The canvas has one pixel per real screen pixel and is drawn through a
+// transform, so all layout stays in CSS px. Pixel art still has to land on
+// whole DEVICE pixels or its edges smear, which is what these two do.
+let DPR = 1;   // set whenever the canvas is (re)sized
+const snap = (v: number): number => Math.round(v*DPR)/DPR;
+function fillPx(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number): void {
+  const l = snap(x), t = snap(y);
+  ctx.fillRect(l, t, snap(x+w)-l, snap(y+h)-t);
+}
+
+// ── Lettering ─────────────────────────────────────────────────────────────
+// All text except the wordmarks, in letters drawn for this game on the 8x8 grid
+// of early arcade machines: 7x7, uprights two pixels thick and bars one.
+// They're painted here instead of loaded as a font, so they're ready on the
+// first frame and every letter pixel can be a whole number of screen pixels.
+const LETTERS: Record<string, string[]> = {};
+for(const block of `
+A       B       C       D       E       F       G       H       I       J
+..###.. ######. ..####. #####.. ####### ####### ..##### ##...## .###### .....##
+.##.##. ##...## .##..## ##..##. ##..... ##..... .##.... ##...## ...##.. .....##
+##...## ##...## ##..... ##...## ##..... ##..... ##..... ##...## ...##.. .....##
+##...## ######. ##..... ##...## ######. ######. ##..### ####### ...##.. .....##
+####### ##...## ##..... ##...## ##..... ##..... ##...## ##...## ...##.. .....##
+##...## ##...## .##..## ##..##. ##..... ##..... .##..## ##...## ...##.. ##...##
+##...## ######. ..####. #####.. ####### ##..... ..##### ##...## .###### .#####.
+
+K       L       M       N       O       P       Q       R       S       T
+##...## ##..... ##...## ##...## .#####. ######. .#####. ######. .####.. .######
+##..##. ##..... ###.### ###..## ##...## ##...## ##...## ##...## ##..##. ...##..
+##.##.. ##..... ####### ####.## ##...## ##...## ##...## ##...## ##..... ...##..
+####... ##..... ##.#.## ####### ##...## ##...## ##...## ##..### .#####. ...##..
+#####.. ##..... ##.#.## ##.#### ##...## ######. ##.#### #####.. .....## ...##..
+##.###. ##..... ##...## ##..### ##...## ##..... ##..##. ##.###. ##...## ...##..
+##..### ####### ##...## ##...## .#####. ##..... .####.# ##..### .#####. ...##..
+
+U       V       W       X       Y       Z       :       !       ?       +
+##...## ##...## ##...## ##...## .##..## ####### ....... ...##.. .#####. .......
+##...## ##...## ##...## ###.### .##..## ....### ..##... ...##.. ##...## ...##..
+##...## ##...## ##.#.## .#####. .##..## ...###. ..##... ...##.. ....##. ...##..
+##...## .##.##. ##.#.## ..###.. ..####. ..###.. ....... ...##.. ...##.. .######
+##...## .##.##. ####### .#####. ...##.. .###... ....... ...##.. ...##.. ...##..
+##...## ..###.. .##.##. ###.### ...##.. ###.... ..##... ....... ....... ...##..
+.#####. ...#... .##.##. ##...## ...##.. ####### ..##... ...##.. ...##.. .......
+
+0       1       2       3       4       5       6       7       8       9       -       x
+..###.. ...##.. .#####. .###### ...###. ######. ..####. ####### .#####. .#####. ....... .......
+.##.##. ..###.. ##...## ....##. ..####. ##..... .##.... ##...## ##...## ##...## ....... .......
+##...## ...##.. ....### ...##.. .##.##. ######. ##..... ....##. ##...## ##...## ....... ##..##.
+##...## ...##.. ..####. ..####. ##..##. .....## ######. ...##.. .#####. .###### .###### .####..
+##...## ...##.. .####.. .....## ####### .....## ##...## ..##... ##...## .....## ....... ..##...
+.##.##. ...##.. ###.... ##...## ....##. ##...## ##...## ..##... ##...## ....##. ....... .####..
+..###.. .###### ####### .#####. ....##. .#####. .#####. ..##... .#####. .####.. ....... ##..##.
+`.trim().split("\n\n")){
+  const [names, ...rows] = block.split("\n").map(line => line.trim().split(/\s+/));
+  names.forEach((ch, i)=>{ LETTERS[ch] = rows.map(row => row[i]); });
+}
+const LETTER = 7, PITCH = 8;   // a letter's size and the step to the next one, in letter pixels
+
+// The size of one letter pixel for text asked for at `px`: the smallest whole
+// number of screen pixels that gives at least 88% of it, so letters never blur
+// and err on the big side. Text stops shrinking at 10px.
+const letterPx = (px: number): number => Math.ceil(Math.max(10, px)/PITCH*0.88*DPR)/DPR;
+const textW = (text: string, cell: number): number => (text.length*PITCH - 1)*cell;
+// The height a line of text needs: what was asked for, or its letters if those
+// came out taller (small windows, where they've stopped shrinking).
+const lineH = (px: number): number => Math.max(Math.round(px), LETTER*letterPx(px));
+
+// Each letter is painted once per size and colour and then stamped. The dark
+// copy, one letter pixel down and right, keeps it readable with a ship behind it.
+const stamps = new Map<string, HTMLCanvasElement>();
+function letterStamp(ch: string, k: number, color: string): HTMLCanvasElement {
+  const key = ch + k + color, hit = stamps.get(key);
+  if(hit) return hit;
+  const bmp = document.createElement("canvas");
+  bmp.width = bmp.height = PITCH*k;
+  const c2 = bmp.getContext("2d")!;
+  const paint = (off: number, fill: string): void => {
+    c2.fillStyle = fill;
+    LETTERS[ch].forEach((row, r)=>[...row].forEach((v, c)=>{ if(v==="#") c2.fillRect((c+off)*k, (r+off)*k, k, k); }));
+  };
+  paint(1, "#02040c"); paint(0, color);
+  stamps.set(key, bmp);
+  return bmp;
+}
+type Align = "left" | "center" | "right";
+// `top` is the top of the letters, `cell` the size of a letter pixel (letterPx).
+function drawText(ctx: CanvasRenderingContext2D, text: string, x: number, top: number, cell: number, color: string, align: Align = "left"): void {
+  const left = snap(x - (align==="left" ? 0 : textW(text, cell)/(align==="center" ? 2 : 1))), y = snap(top), size = PITCH*cell;
+  [...text].forEach((ch, i)=>{
+    if(LETTERS[ch]) ctx.drawImage(letterStamp(ch, Math.round(cell*DPR), color), left + i*size, y, size, size);
+  });
+}
+// The same, centred in a line `px` tall that starts at y.
+function drawLine(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, px: number, color: string, align: Align = "left"): void {
+  const cell = letterPx(px);
+  drawText(ctx, text, x, y + (px - LETTER*cell)/2, cell, color, align);
+}
+
+const BAR_PAD = 10;   // the dark backing reaches this far past each side of the boss bar
+// Where the lines at the top of the screen go. Letters are rarely exactly the
+// height asked for, so each row starts below the real bottom of the one above.
+// The hearts and the boss bar share the score's row.
+interface Hud { scoreX: number; small: number; big: number; label: number; score: number; mult: number; bottom: number; barW: number; }
+function hudRows(W: number, sc: number): Hud {
+  const mbox = muteBox(sc), scoreX = mbox.left + mbox.size + Math.round(10*sc);   // cleared past the speaker button
+  const barW = Math.min(200*sc, W*0.36);                                          // the boss bar
+  // On a narrow phone the text shrinks until it clears the boss bar's backing.
+  const room = (W - barW)/2 - BAR_PAD*sc - scoreX;
+  const fit = (k: number, text: string): number => Math.max(1, Math.min(k, Math.floor(room*DPR/textW(text, 1))));
+  const k = fit(Math.round(letterPx(12*sc)*DPR), "SCORE:"), small = k/DPR;
+  const big = fit(Math.max(Math.round(letterPx(16*sc)*DPR), Math.ceil(k*4/3)), "0000")/DPR;   // a third taller than its label
+  const gap = Math.max(sc, small*0.6);   // where the letters are big for the screen, the gaps grow with them
+  const label = 7*sc, score = Math.max(22*sc, label + LETTER*small + 4*gap), mult = score + LETTER*big + 4.5*gap;
+  return { scoreX, small, big, label, score, mult, bottom: mult + LETTER*small + 4*gap, barW };
+}
+
 // ── Title screen ──────────────────────────────────────────────────────────
 // "Space Invaders" is a registered trademark of Taito (USPTO 88984221, live in
 // the entertainment-services class), so the game ships under its own name.
@@ -223,10 +421,10 @@ function drawPixelText(ctx: CanvasRenderingContext2D, line: string, cx: number, 
     for(let r=0;r<GLYPH_H;r++) for(let c=0;c<GLYPH_W;c++){
       if(!lit(g,r,c)) continue;
       const x = cur + c*cell + off, y = top + r*cell + off;
-      if(!lit(g,r-1,c)) ctx.fillRect(x, y, cell, lw);
-      if(!lit(g,r+1,c)) ctx.fillRect(x, y+cell-lw, cell, lw);
-      if(!lit(g,r,c-1)) ctx.fillRect(x, y, lw, cell);
-      if(!lit(g,r,c+1)) ctx.fillRect(x+cell-lw, y, lw, cell);
+      if(!lit(g,r-1,c)) fillPx(ctx, x, y, cell, lw);
+      if(!lit(g,r+1,c)) fillPx(ctx, x, y+cell-lw, cell, lw);
+      if(!lit(g,r,c-1)) fillPx(ctx, x, y, lw, cell);
+      if(!lit(g,r,c+1)) fillPx(ctx, x+cell-lw, y, lw, cell);
     }
     cur += (GLYPH_W+1)*cell;
   }
@@ -238,7 +436,7 @@ function drawPixelText(ctx: CanvasRenderingContext2D, line: string, cx: number, 
     const g = FONT5X7[ch] ?? FONT5X7[" "];
     for(let r=0;r<GLYPH_H;r++) for(let c=0;c<GLYPH_W;c++){
       if(!lit(g,r,c)) continue;
-      ctx.fillRect(cur + c*cell, top + r*cell, cell-gap, cell-gap);
+      fillPx(ctx, cur + c*cell, top + r*cell, cell-gap, cell-gap);
     }
     cur += (GLYPH_W+1)*cell;
   }
@@ -261,7 +459,7 @@ function drawPixelTextDissolveLine(ctx: CanvasRenderingContext2D, line: string, 
       if(g[r*GLYPH_W+c]!=="1") continue;
       const visible = cellRand(seed, idx) > progress;   // hides as progress rises
       idx++;
-      if(visible) ctx.fillRect(cur + c*cell, top + r*cell, cell-gap, cell-gap);
+      if(visible) fillPx(ctx, cur + c*cell, top + r*cell, cell-gap, cell-gap);
     }
     cur += (GLYPH_W+1)*cell;
   }
@@ -297,7 +495,7 @@ function drawStarfield(ctx: CanvasRenderingContext2D, H: number, sc: number, t: 
   ctx.globalAlpha=1;
 }
 
-function drawTitleScreen(ctx: CanvasRenderingContext2D, W: number, H: number, sc: number, t: number, stars: Star[], mobile: boolean): void {
+function drawTitleScreen(ctx: CanvasRenderingContext2D, W: number, H: number, sc: number, t: number, stars: Star[], mobile: boolean, touch: boolean): void {
   ctx.fillStyle="#050a1a"; ctx.fillRect(0,0,W,H);
   drawStarfield(ctx, H, sc, t, stars);
 
@@ -314,11 +512,9 @@ function drawTitleScreen(ctx: CanvasRenderingContext2D, W: number, H: number, sc
   // Ship scale matches the in-flight ship (not a bumped-up "hero" size) - it
   // used to run 35-60% bigger here, which read fine alone but visibly
   // changed size the instant a run started.
-  const msg = mobile ? "TAP TO START" : "PRESS ENTER TO START";
-  const fpx = Math.round(13*sc);
-  ctx.textBaseline="top"; ctx.textAlign="left";
-  ctx.font=`${fpx}px ${FONT}`;
-  const tw = ctx.measureText(msg).width, cw = Math.round(9*sc);
+  const msg = touch ? "TAP TO START" : "PRESS ENTER TO START";
+  const fpx = Math.round(13*sc), letter = letterPx(fpx);
+  const tw = textW(msg, letter), cw = Math.round(9*sc);
   const y = promptTopY(H, sc, mobile);
   const px = W/2 - (tw + 5*sc + cw)/2;
 
@@ -327,12 +523,11 @@ function drawTitleScreen(ctx: CanvasRenderingContext2D, W: number, H: number, sc
   const shipY = shipRestY(H, sc, mobile);
   drawJet(ctx, W/2, shipY, sc, t, false);
 
-  ctx.fillStyle="#8aa0c8"; ctx.fillText(msg, px, y);
+  drawLine(ctx, msg, px, y, fpx, LABEL);
   if(Math.floor(t/28)%2===0){
     ctx.fillStyle=TITLE_FILL;
-    ctx.fillRect(px + tw + 5*sc, y, cw, fpx);
+    fillPx(ctx, px + tw + 5*sc, y + (fpx - LETTER*letter)/2, cw, LETTER*letter);
   }
-  ctx.textAlign="center"; ctx.textBaseline="alphabetic";
 }
 
 // ── Result screens (defeat / victory) ─────────────────────────────────────
@@ -342,12 +537,14 @@ const OVER_FILL = "#ff2e4d";      // danger red, distinct from the jet-orange ti
 const OVER_EDGE = "#7a1626";
 const WIN_FILL  = "#e8b53a";      // victory gold, picked up from the boss's trim
 const WIN_EDGE  = "#7a5410";
-const GAMEOVER_SECS = 15;         // auto-restart countdown, both endings
+const GAMEOVER_SECS = 15;         // both endings go back to the title screen after this
+const END_GUARD = 30;             // frames an ending ignores confirms, so a shot fired as you died can't skip it
 
 interface ResultOpts {
   lines: string[];                 // wordmark, one entry per line
   fill: string; edge: string;
   stats: Array<[string, string]>;  // [label, value] rows
+  newBest: boolean;
   sel: number;                     // 0 = YES, 1 = NO
   secsLeft: number;
 }
@@ -357,45 +554,55 @@ type EndButtons = { yes: Rect; no: Rect };
 // Centered "LABEL  value" row, both halves the same size and color so
 // neither reads as secondary. Returns the y below the row so callers can stack.
 function drawStatRow(ctx: CanvasRenderingContext2D, label: string, value: string, cx: number, y: number, sc: number): number {
-  const px = Math.round(17*sc);
-  ctx.textBaseline="top"; ctx.textAlign="left";
-  ctx.font=`${px}px ${FONT}`;
-  const lw = ctx.measureText(label).width;
-  const vw = ctx.measureText(value).width;
-  const gap = 10*sc, x0 = cx - (lw + gap + vw)/2;
-  ctx.fillStyle="#ffffff";
-  ctx.fillText(label, x0, y);
-  ctx.fillText(value, x0 + lw + gap, y);
+  const px = lineH(17*sc), cell = letterPx(px);
+  const lw = textW(label, cell), gap = 12*cell;   // wider than a word space, so "WAVE 3" stays together
+  const x0 = cx - (lw + gap + textW(value, cell))/2;
+  drawLine(ctx, label, x0, y, px, "#ffffff");
+  drawLine(ctx, value, x0 + lw + gap, y, px, "#ffffff");
   return y + px;
 }
 
-function drawResultScreen(ctx: CanvasRenderingContext2D, W: number, H: number, sc: number, _t: number, stars: Star[], mobile: boolean, o: ResultOpts): EndButtons {
+function drawResultScreen(ctx: CanvasRenderingContext2D, W: number, H: number, sc: number, stars: Star[], mobile: boolean, touch: boolean, o: ResultOpts): EndButtons {
   ctx.fillStyle="#050a1a"; ctx.fillRect(0,0,W,H);
   stars.forEach(st=>{ ctx.globalAlpha=st.b*0.5; ctx.fillStyle="#fff"; ctx.fillRect(st.x,st.y,st.size,st.size); });
   ctx.globalAlpha=1;
 
+  // Everything under the wordmark is measured first: a sideways phone is barely
+  // 390px tall, and the wordmark has to give way for the options to stay on it.
+  const squeeze = Math.min(1, H/640);
+  const statPx = lineH(17*sc), statGap = 8*sc, fpx = lineH(13*sc), optPx = lineH(17*sc), cpx = lineH(11*sc);
+  const gapStats = (mobile ? 32 : 46)*squeeze, gapPrompt = (mobile ? 30 : 42)*squeeze;
+  // Hit box hugs the caret+label rather than stretching into a wide bar.
+  // Touch forces the 48px accessibility floor on height; desktop just pads
+  // generously since it's mouse-driven and doesn't need that floor.
+  const boxH = touch ? 48 : optPx + 28*sc;
+  const rows = o.stats.length + (o.newBest ? 1 : 0);
+  const below = gapStats + rows*statPx + (rows-1)*statGap + gapPrompt + fpx + 14*sc + optPx/2 + boxH/2 + 16*sc + cpx;
+
   const wide = Math.max(...o.lines.map(titleCells));
   const LINE_GAP = 2;
   const tallCells = o.lines.length*GLYPH_H + (o.lines.length-1)*LINE_GAP;
-  const cell = Math.max(2, Math.min((W*0.62)/wide, (H*0.30)/tallCells));
+  const margin = H*0.05;
+  const cell = Math.max(2, Math.min((W*0.62)/wide, (H*0.30)/tallCells, (H - margin*2 - below)/tallCells));
   const blockH = tallCells*cell;
-  const blockTop = H*(mobile ? 0.24 : 0.22);
+  const blockTop = Math.max(margin, Math.min(H*(mobile ? 0.24 : 0.22), H - margin - below - blockH));
   let top = blockTop;
   for(const ln of o.lines){ drawPixelText(ctx, ln, W/2, top, cell, o.fill, o.edge); top += (GLYPH_H+LINE_GAP)*cell; }
 
   // Run result
-  let y = blockTop + blockH + (mobile ? 32 : 46);
-  o.stats.forEach(([label, value], i)=>{ y = drawStatRow(ctx, label, value, W/2, i===0 ? y : y + 8*sc, sc); });
+  let y = blockTop + blockH + gapStats;
+  o.stats.forEach(([label, value], i)=>{ y = drawStatRow(ctx, label, value, W/2, i===0 ? y : y + statGap, sc); });
+  if(o.newBest){
+    y += statGap;
+    drawLine(ctx, "NEW BEST!", W/2, y, statPx, WIN_FILL, "center");
+    y += statPx;
+  }
 
   // "PLAY AGAIN?" prompt
-  const fpx = Math.round(13*sc);
-  ctx.textBaseline="top"; ctx.textAlign="center";
-  ctx.font=`${fpx}px ${FONT}`;
-  const py = y + (mobile ? 30 : 42);
-  ctx.fillStyle="#ffffff"; ctx.fillText("PLAY AGAIN?", W/2, py);
+  const py = y + gapPrompt;
+  drawLine(ctx, "PLAY AGAIN?", W/2, py, fpx, "#ffffff", "center");
 
   // YES / NO with a caret marking the selection, rather than boxing both.
-  const optPx = Math.round(17*sc);
   const oy = py + fpx + 14*sc;
   const caretW = 9*sc, caretGap = 7*sc;
   const slot = caretW + caretGap;
@@ -406,8 +613,7 @@ function drawResultScreen(ctx: CanvasRenderingContext2D, W: number, H: number, s
   // off-centre (only one caret is ever inked, so a slot reserved on both
   // sides leaves asymmetric dead space). Same side-by-side layout on mobile
   // and desktop; only the tap target's height differs below.
-  ctx.font=`${optPx}px ${FONT}`; ctx.textAlign="left";
-  const yesW = ctx.measureText("YES").width, noW = ctx.measureText("NO").width;
+  const optCell = letterPx(optPx), yesW = textW("YES", optCell), noW = textW("NO", optCell);
   const optGap = 48*sc;
   const totalW = yesW + optGap + noW;
   const x0 = W/2 - totalW/2;
@@ -423,32 +629,38 @@ function drawResultScreen(ctx: CanvasRenderingContext2D, W: number, H: number, s
     ctx.closePath(); ctx.fill();
   };
   ctx.fillStyle = o.fill; caret(o.sel === 0 ? yesX : noX);
-  ctx.fillStyle = o.sel === 0 ? "#ffffff" : "#5a6b88"; ctx.fillText("YES", yesX, oy);
-  ctx.fillStyle = o.sel === 1 ? "#ffffff" : "#5a6b88"; ctx.fillText("NO",  noX,  oy);
+  drawLine(ctx, "YES", yesX, oy, optPx, o.sel === 0 ? "#ffffff" : "#5a6b88");
+  drawLine(ctx, "NO",  noX,  oy, optPx, o.sel === 1 ? "#ffffff" : "#5a6b88");
 
-  // Hit box hugs the caret+label rather than stretching into a wide bar.
-  // Mobile forces the 48px accessibility floor on height; desktop just pads
-  // generously since it's mouse-driven and doesn't need that floor.
-  const padX = 10*sc, padY = 14*sc;
-  const boxH = mobile ? 48 : optPx + padY*2;
+  const padX = 10*sc;
   const boxY = oy + optPx/2 - boxH/2;
   const yesBox: Rect = { x: yesX - slot - padX, y: boxY, w: slot + yesW + padX*2, h: boxH };
   const noBox: Rect  = { x: noX  - slot - padX, y: boxY, w: slot + noW  + padX*2, h: boxH };
-  const afterOptionsY = boxY + boxH;
 
-  // Countdown to the automatic restart — unchanged behaviour, just moved below.
-  const cpx = Math.round(11*sc);
-  ctx.font=`${cpx}px ${FONT}`; ctx.textAlign="center"; ctx.fillStyle="#5a6b88";
-  ctx.fillText(`RESTARTING IN ${o.secsLeft}`, W/2, afterOptionsY + 16*sc);
-  ctx.textBaseline="alphabetic";
+  drawLine(ctx, `TITLE SCREEN IN ${o.secsLeft}`, W/2, boxY + boxH + 16*sc, cpx, LABEL, "center");
 
   return { yes: yesBox, no: noBox };
 }
 
-interface Sfx { unlock(): void; setMuted(m: boolean): void; setBgmWanted(w: boolean): void; shoot(): void; enemyShoot(): void; win(): void; lose(): void; dispose(): void; }
+type BeamSound = "off" | "charge" | "fire";
+interface Sfx {
+  unlock(): void; setMuted(m: boolean): void; setHidden(h: boolean): void;
+  setBgmWanted(w: boolean): void; setBeam(b: BeamSound): void;
+  shoot(): void; enemyShoot(): void; dive(): void;
+  hit(): void; deflect(): void; hurt(): void; explode(size: 0 | 1 | 2): void;
+  win(): void; lose(): void; dispose(): void;
+}
 function makeSfx(): Sfx {
   let ctx: AudioContext | null = null;
   let muted = false;
+
+  // Every voice goes through one gain node, so muting also silences whatever
+  // is already sounding (the beam runs for two seconds), not just the next cue.
+  let bus: GainNode | null = null;
+  const out = (ac: AudioContext): GainNode => {
+    if(!bus){ bus = ac.createGain(); bus.gain.value = muted ? 0 : 1; bus.connect(ac.destination); }
+    return bus;
+  };
 
   // ── Title-screen BGM ──────────────────────────────────────────────────
   // A short arpeggiated loop over Am-F-C-G, synthesized the same way as the
@@ -488,7 +700,7 @@ function makeSfx(): Sfx {
     g.gain.setValueAtTime(0, t0);
     g.gain.linearRampToValueAtTime(vol, t0 + 0.02);         // soft attack — no click
     g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
-    osc.connect(g); g.connect(ctx.destination);
+    osc.connect(g); g.connect(out(ctx));
     osc.start(t0); osc.stop(t0 + dur + 0.05);
   };
   const bgmScheduleAhead = (): void => {
@@ -536,11 +748,17 @@ function makeSfx(): Sfx {
     if(ctx.state === "suspended") void ctx.resume().then(syncBgm);   // resume() is async
     return ctx;
   };
+  // The context, but only when a cue would actually be heard. Before the first
+  // user gesture it isn't running yet: stay silent.
+  const ready = (): AudioContext | null => {
+    if(muted) return null;
+    const ac = ensure();
+    return ac && ac.state === "running" ? ac : null;
+  };
   // `at` offsets the note from now, so multi-note cues schedule in one call.
   const blip = (f0: number, f1: number, dur: number, type: OscillatorType, vol: number, at: number = 0): void => {
-    if(muted) return;
-    const ac = ensure();
-    if(!ac || ac.state !== "running") return;   // before the first user gesture: stay silent
+    const ac = ready();
+    if(!ac) return;
     const t0 = ac.currentTime + at;
     const osc = ac.createOscillator(), g = ac.createGain();
     osc.type = type;
@@ -548,19 +766,112 @@ function makeSfx(): Sfx {
     osc.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
     g.gain.setValueAtTime(vol, t0);
     g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-    osc.connect(g); g.connect(ac.destination);
+    osc.connect(g); g.connect(out(ac));
     osc.start(t0); osc.stop(t0 + dur);
   };
+
+  // Oscillators can't make a bang; that takes noise. Each random level is held
+  // for a few samples, which gives the coarse crunch of an old arcade noise
+  // channel and sits better beside the square waves than smooth white noise.
+  let noiseBuf: AudioBuffer | null = null;
+  const noise = (ac: AudioContext): AudioBufferSourceNode => {
+    if(!noiseBuf){
+      noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for(let i=0, v=0; i<d.length; i++){ if(i%5===0) v = Math.random()*2-1; d[i] = v; }
+    }
+    const src = ac.createBufferSource();
+    src.buffer = noiseBuf; src.loop = true;
+    return src;
+  };
+  // A noise burst through a closing low-pass: bright crack first, rumble after.
+  const crash = (f0: number, f1: number, dur: number, vol: number): void => {
+    const ac = ready();
+    if(!ac) return;
+    const t0 = ac.currentTime;
+    const src = noise(ac), lp = ac.createBiquadFilter(), g = ac.createGain();
+    lp.type = "lowpass";
+    lp.frequency.setValueAtTime(f0, t0);
+    lp.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    src.connect(lp); lp.connect(g); g.connect(out(ac));
+    src.start(t0, Math.random()); src.stop(t0 + dur);   // random start, so no two bangs are identical
+  };
+
+  // ── Boss beam ─────────────────────────────────────────────────────────
+  // Held rather than fired off, because the beam can end early (either side
+  // destroyed). The game states what it wants every tick, like the BGM above.
+  // Returns the function that lets go of the sound.
+  const beamVoice = (ac: AudioContext, kind: "charge" | "fire"): (() => void) => {
+    const t0 = ac.currentTime;
+    const tone = ac.createBiquadFilter(), level = ac.createGain(), gate = ac.createGain();
+    const lo = ac.createOscillator(), hi = ac.createOscillator(), hiss = noise(ac), hissLevel = ac.createGain();
+    lo.type = "sawtooth"; hi.type = kind === "charge" ? "square" : "sawtooth";
+    tone.type = "lowpass";
+    if(kind === "charge"){
+      // A whine that climbs for exactly as long as the warning lasts.
+      const end = t0 + CORE_CHARGE/60;
+      lo.frequency.setValueAtTime(70, t0);  lo.frequency.exponentialRampToValueAtTime(420, end);
+      hi.frequency.setValueAtTime(141, t0); hi.frequency.exponentialRampToValueAtTime(846, end);
+      tone.frequency.setValueAtTime(500, t0); tone.frequency.exponentialRampToValueAtTime(3200, end);
+      hissLevel.gain.value = 0.15;
+      level.gain.setValueAtTime(0.008, t0); level.gain.exponentialRampToValueAtTime(0.055, end);
+    } else {
+      // Two low saws a few Hz apart so they throb, under a wash of noise.
+      lo.frequency.value = 55; hi.frequency.value = 61;
+      tone.frequency.setValueAtTime(4200, t0); tone.frequency.exponentialRampToValueAtTime(900, t0 + 0.35);
+      hissLevel.gain.value = 0.9;
+      level.gain.setValueAtTime(0.02, t0); level.gain.exponentialRampToValueAtTime(0.1, t0 + 0.05);
+    }
+    hiss.connect(hissLevel); hissLevel.connect(tone);
+    lo.connect(tone); hi.connect(tone);
+    tone.connect(level); level.connect(gate); gate.connect(out(ac));
+    lo.start(t0); hi.start(t0); hiss.start(t0);
+    return () => {
+      const t = ac.currentTime;
+      gate.gain.setTargetAtTime(0, t, 0.03);                // a short fade - cutting it dead would click
+      lo.stop(t + 0.2); hi.stop(t + 0.2); hiss.stop(t + 0.2);
+    };
+  };
+  let beam: BeamSound = "off";
+  let endBeam: (() => void) | null = null;
+
   return {
     unlock(){                                              // call from inside a user gesture
       if(bgmWanted) bgmGraceUntil = performance.now() + 700;
       void ensure();
       syncBgm();
     },
-    setMuted(m){ muted = m; },
+    setMuted(m){
+      muted = m;
+      if(ctx && bus) bus.gain.setTargetAtTime(m ? 0 : 1, ctx.currentTime, 0.01);
+    },
+    // A hidden tab stops the game loop but not the audio clock, so without this
+    // the music would play on (in lumps - background timers are throttled).
+    setHidden(h){
+      if(!ctx) return;
+      if(h) void ctx.suspend(); else void ctx.resume().then(syncBgm);
+    },
     setBgmWanted(w){ bgmWanted = w; syncBgm(); },
+    setBeam(b){
+      if(b === beam) return;
+      beam = b;
+      endBeam?.(); endBeam = null;
+      if(b !== "off" && ctx && ctx.state === "running") endBeam = beamVoice(ctx, b);
+    },
     shoot(){ blip(880, 320, 0.07, "square", 0.05); },        // player: bright descending pew
     enemyShoot(){ blip(240, 90, 0.12, "sawtooth", 0.06); },  // enemy/boss: low buzzy zap
+    dive(){ blip(1150, 260, 0.42, "triangle", 0.06); },      // a diver peeling off: falling whistle
+    hit(){ blip(1300, 620, 0.07, "square", 0.05); crash(5200, 2400, 0.07, 0.08); },  // your shot on armour: clank
+    deflect(){ blip(2350, 2100, 0.07, "triangle", 0.05); },  // your shot on the boss's shield: a dull "tink", no crunch
+    hurt(){ blip(440, 70, 0.3, "sawtooth", 0.1); crash(3000, 350, 0.24, 0.15); },     // your ship is hit
+    // 0 = fighter, 1 = gunship, 2 = your ship, or one of the boss's three parts.
+    explode(size){
+      const [f0, f1, dur, vol] = ([[2600, 260, 0.24, 0.13], [2200, 150, 0.45, 0.2], [1900, 80, 0.85, 0.26]] as const)[size];
+      crash(f0, f1, dur, vol);
+      blip([190, 130, 95][size], [48, 34, 28][size], dur*0.8, "square", vol*0.35);    // the thump under the crackle
+    },
     // Victory: rising C-E-G-C arpeggio, last note held.
     win(){ [523,659,784,1047].forEach((f,i,a)=> blip(f, f, i===a.length-1 ? 0.36 : 0.13, "square", 0.055, i*0.11)); },
     // Defeat: two detuned voices sliding to the floor — a power-down.
@@ -568,7 +879,7 @@ function makeSfx(): Sfx {
     dispose(){
       bgmOn = false;
       if(bgmTimer !== null){ clearTimeout(bgmTimer); bgmTimer = null; }
-      void ctx?.close(); ctx = null;
+      void ctx?.close(); ctx = null; bus = null; noiseBuf = null; beam = "off"; endBeam = null;
     },
   };
 }
@@ -588,26 +899,50 @@ function drawHeart(ctx: CanvasRenderingContext2D, x: number, y: number, ps: numb
     if(HEART[r][c]!==1) continue;
     // when empty, draw only the perimeter so the heart reads as a hollow outline
     if(!filled && on(r-1,c) && on(r+1,c) && on(r,c-1) && on(r,c+1)) continue;
-    ctx.fillRect(Math.round(x+c*ps), Math.round(y+r*ps), Math.ceil(ps), Math.ceil(ps));
+    fillPx(ctx, x+c*ps, y+r*ps, ps, ps);
   }
 }
 
 // ── Pixel-art sprite system ──
 // 0 = transparent. Each number maps to a color in the sprite's palette.
-function drawSprite(ctx: CanvasRenderingContext2D, sprite: Sprite, cx: number, cy: number, pixel: number): void {
+// Each sprite is painted once at its exact on-screen size and then stamped,
+// instead of filling thousands of little squares every frame. One size per
+// sprite is enough, since the scale only changes when the window does.
+const bitmaps = new Map<Sprite, { px: number; bmp: HTMLCanvasElement }>();
+function spriteBitmap(sprite: Sprite, px: number): HTMLCanvasElement {
+  const hit = bitmaps.get(sprite);
+  if(hit && hit.px === px) return hit.bmp;
   const { grid, palette } = sprite;
-  const rows = grid.length, cols = grid[0].length;
-  const ox = Math.round(cx - (cols * pixel) / 2);
-  const oy = Math.round(cy - (rows * pixel) / 2);
-  const ps = Math.ceil(pixel);
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const v = grid[r][c];
-      if (!v) continue;
-      ctx.fillStyle = palette[v];
-      ctx.fillRect(ox + Math.floor(c * pixel), oy + Math.floor(r * pixel), ps, ps);
-    }
-  }
+  // Cells share rounded edges, so none overlaps or drops out: rounding every
+  // cell up to a whole pixel used to cover half of the small enemies' detail.
+  const edge = (i: number): number => Math.round(i*px);
+  const bmp = document.createElement("canvas");
+  bmp.width = Math.max(1, edge(grid[0].length)); bmp.height = Math.max(1, edge(grid.length));
+  const c2 = bmp.getContext("2d")!;
+  grid.forEach((row, r)=>row.forEach((v, c)=>{
+    if(!v) return;
+    c2.fillStyle = palette[v];
+    c2.fillRect(edge(c), edge(r), edge(c+1)-edge(c), edge(r+1)-edge(r));
+  }));
+  bitmaps.set(sprite, { px, bmp });
+  return bmp;
+}
+function drawSprite(ctx: CanvasRenderingContext2D, sprite: Sprite, cx: number, cy: number, pixel: number): void {
+  const bmp = spriteBitmap(sprite, pixel*DPR);
+  const w = bmp.width/DPR, h = bmp.height/DPR;
+  ctx.drawImage(bmp, snap(cx - w/2), snap(cy - h/2), w, h);
+}
+// The same shape in solid white, for the blink when armour takes a hit.
+function whiteout(s: Sprite): Sprite {
+  return { grid: s.grid, palette: Object.fromEntries(Object.keys(s.palette).map(k=>[k, "#ffffff"])) };
+}
+// Symmetric sprites can be written as their left half in text; the right half
+// is the mirror image.
+function mirrored(rows: string[], key: string, palette: Record<number, string>): Sprite {
+  return { palette, grid: rows.map(row => {
+    const half = [...row].map(ch => key.indexOf(ch));   // "." is index 0 = transparent
+    return [...half, ...[...half].reverse()];
+  }) };
 }
 
 // Player jet — converted from reference. Flame rows removed (drawn dynamically). 30w x 19h
@@ -647,10 +982,10 @@ const FL = { core:"#aef6ff", coreHot:"#ffffff", mid:"#00dbdb", deep:"#0066a8", e
 function drawFlames(ctx: CanvasRenderingContext2D, x: number, y: number, sc: number, t: number, moving: boolean): void {
   const pixel = Math.max(1, 1.5 * sc);
   const cols = 30, rows = 19;
-  const ox = Math.round(x - (cols * pixel) / 2);
-  const oy = Math.round(y - (rows * pixel) / 2);
-  const ps = Math.ceil(pixel);
+  const ox = snap(x - (cols * pixel) / 2);
+  const oy = snap(y - (rows * pixel) / 2);
   const baseY = oy + rows * pixel;
+  const dot = (cx: number, yy: number): void => fillPx(ctx, cx, yy, pixel, pixel);
 
   FLAME_COLS.forEach((col, idx) => {
     const stagger = idx * Math.PI;
@@ -678,22 +1013,22 @@ function drawFlames(ctx: CanvasRenderingContext2D, x: number, y: number, sc: num
 
       if (frac < 0.45) {
         ctx.fillStyle = FL.deep;
-        if (edgeFlick) ctx.fillRect(cx - pixel, yy, ps, ps);
+        if (edgeFlick) dot(cx - pixel, yy);
         ctx.fillStyle = FL.edge;
-        ctx.fillRect(cx + 2*pixel, yy, ps, ps);
+        dot(cx + 2*pixel, yy);
         ctx.fillStyle = coreColor;
-        ctx.fillRect(cx, yy, ps, ps);
-        ctx.fillRect(cx + pixel, yy, ps, ps);
+        dot(cx, yy);
+        dot(cx + pixel, yy);
       } else if (frac < 0.72) {
         ctx.fillStyle = FL.deep;
         const side = edgeFlick ? -1 : 1;
-        ctx.fillRect(cx + Math.floor(pixel*0.5) + side*pixel, yy, ps, ps);
+        dot(cx + pixel*0.5 + side*pixel, yy);
         ctx.fillStyle = coreColor;
-        ctx.fillRect(cx + Math.floor(pixel*0.5), yy, ps, ps);
+        dot(cx + pixel*0.5, yy);
       } else {
         const jitter = Math.sin(fast*5 + i) > 0.4 ? pixel : 0;
         ctx.fillStyle = coreColor;
-        ctx.fillRect(cx + Math.floor(pixel*0.5) + jitter*0.3, yy, ps, ps);
+        dot(cx + pixel*0.5 + jitter*0.3, yy);
       }
     }
   });
@@ -729,28 +1064,132 @@ const ENEMY_SPRITE: Sprite = {
   ],
 };
 
+
+// The two other enemies share the fighter's materials: black outline, grey
+// hull, faction red, gold vents and guns.
+const HULL_KEY = ".KDGLRYCPV";
+const HULL: Record<number, string> = {
+  1:"#000000", 2:"#2b2b2b", 3:"#555555", 4:"#808080", 5:"#e8443a", 6:"#e8b53a",
+  7:"#80d5ff", 8:"#3c1659", 9:"#8a3fd1",
+};
+// Diver — narrow, wings swept back. 24w x 21h
+const DIVER_SPRITE = mirrored([
+  "........KKKK",
+  "........KYYK",
+  ".......KKRRK",
+  "......KRKGGL",
+  ".....KRRKGLL",
+  "....KRRRKGLL",
+  "...KRRRGKGGL",
+  "..KRRRGGKDGG",
+  ".KRRRGGKKGGG",
+  ".KRRGGKDKGGC",
+  "KRRGGK.KKGCC",
+  "KRRGK...KGCC",
+  "KRRGK...KGCC",
+  "KRGK....KLCC",
+  "KRGK....KLGC",
+  "KYK......KLG",
+  "KYK......KLL",
+  ".K.......KGL",
+  "..........KG",
+  "..........KG",
+  "...........K",
+], HULL_KEY, HULL);
+// Gunship — a heavy drone: four engine pods round a small version of the boss's
+// core. Its fans turn by swapping colours, not shapes: + and # are the blades
+// standing upright, x and % the same blades turned 45 degrees. 52w x 48h
+const GUNSHIP_ROWS = [
+  ".....KGDDDGK..............",
+  ".....KGDDDGK..............",
+  "....KKGGGGGKK.............",
+  "...KMMGGGGGMMK............",
+  "..KMRRRRRRRRRMK...........",
+  ".KMRRRKKKKKRRRMK..........",
+  "KMMRKKDD+DDKKRMMK.........",
+  "KMRRKDxD+DxDKRRMK.........",
+  "KMRKDDxD#DxDDKRMK.........",
+  "KMRKDDD%D%DDDKRMK.........",
+  "KMRKD++LLL++DKRMK.........",
+  "KMRKDDxD#DxDDKRMK.........",
+  "KMRRKDxD+DxDKRRMK......KKK",
+  "KMMRKKDD+DDKKRMMKK...KKWWW",
+  ".KMRRRKKKKKRRRMLLGK.KWWWLL",
+  "..KMRRRRRRRRRMGLLLGKWWLLLL",
+  "...KMMRRRRRMMGGGLLLWLLDDDD",
+  "....KKMMMMMKKGGGGLWWLDDPPP",
+  "......KKKKK..KKGGWWLDDPPPP",
+  "...............KGWLLDPPVVV",
+  "................KWLDDPPVVX",
+  "................KWLDPPVVXX",
+  "................KWLDPPVVVX",
+  "................KWLDPPVVVV",
+  "................KGLDDPPVVV",
+  "...............KGGLLDPPVVV",
+  "......KKKKK..KKGGGGLDDPPPP",
+  "....KKMMMMMKKGGGLLGGLDDPPP",
+  "...KMMRRRRRMMGLLLGGGLLDDDD",
+  "..KMRRRRRRRRRMLLGGGKGGLLLL",
+  ".KMRRRKKKKKRRRMGGGK.KGGGLL",
+  "KMMRKKDD+DDKKRMMKK...KKYYY",
+  "KMRRKDxD+DxDKRRMK.....KYYY",
+  "KMRKDDxD#DxDDKRMK.....KYYY",
+  "KMRKDDD%D%DDDKRMK.....KYYY",
+  "KMRKD++LLL++DKRMK.....KYYY",
+  "KMRKDDxD#DxDDKRMK.....KOOK",
+  "KMRRKDxD+DxDKRRMK.....KOOK",
+  "KMMRKKDD+DDKKRMMK......KKK",
+  ".KMRRRKKKKKRRRMK..........",
+  "..KMRRRRRRRRRMK...........",
+  "...KMMRRRRRMMK............",
+  "....KKYYYYYKK.............",
+  ".....KYYYYYK..............",
+  ".....KYYYYYK..............",
+  ".....KOKKKOK..............",
+  ".....KOKKKOK..............",
+  "......KKKKK...............",
+];
+const gunshipFrame = (blades: Record<number, string>): Sprite => mirrored(GUNSHIP_ROWS, HULL_KEY + "WMOX+#x%", {
+  ...HULL, 10:"#b3a9b0", 11:"#a8313f", 12:"#9a7d3e", 13:"#d9a6ff", ...blades,
+});
+const GUNSHIP_FRAMES = [
+  gunshipFrame({ 14:HULL[3], 15:HULL[4], 16:HULL[2], 17:HULL[2] }),
+  gunshipFrame({ 14:HULL[2], 15:HULL[2], 16:HULL[3], 17:HULL[4] }),
+];
+const FAN_TURN = 4;   // game frames each blade position stays up
+
+// What each enemy is worth and how it's put together. frames = its picture, or
+// several to flip through; hw/hh = half its hit box in units; nozzles = thruster
+// positions in sprite cells.
+const KINDS: Record<Kind, { frames: Sprite[]; hp: number; pts: number; hw: number; hh: number; nozzles: number[]; boom: 0 | 1; debris: number }> = {
+  grunt:   { frames: [ENEMY_SPRITE], hp:1, pts:10, hw:11, hh:8,  nozzles:[14.5, 19.5, 24.5], boom:0, debris:10 },
+  diver:   { frames: [DIVER_SPRITE], hp:1, pts:20, hw:9,  hh:8,  nozzles:[10, 14],           boom:0, debris:10 },
+  gunship: { frames: GUNSHIP_FRAMES, hp:4, pts:50, hw:18, hh:17, nozzles:[8.5, 43.5],        boom:1, debris:26 },
+};
+const GUNSHIP_WHITE = whiteout(GUNSHIP_FRAMES[0]);   // the only enemy that survives a hit
+const KIND_OF: Record<string, Kind> = { G:"grunt", D:"diver", S:"gunship" };
+
 // Dynamic enemy thrusters — orange, simple flicker, pointing UP (trailing the descending enemy).
-const ENEMY_NOZZLES = [14.5, 19.5, 24.5];
 const EFLAME = { core:"#ffd27a", mid:"#ff9a2b", deep:"#ff6a1f" };
 
-function drawEnemyThrusters(ctx: CanvasRenderingContext2D, x: number, y: number, sc: number, t: number): void {
+function drawEnemyThrusters(ctx: CanvasRenderingContext2D, x: number, y: number, sc: number, t: number, kind: Kind, thrust: number): void {
+  const { frames: [sprite], nozzles } = KINDS[kind];
   const epx = Math.max(0.5, 0.8 * sc);            // enemy grid pixel (for alignment)
-  const cols = 40, rows = 18;
-  const ox = Math.round(x - (cols * epx) / 2);
-  const oy = Math.round(y - (rows * epx) / 2);
-  const fps = Math.max(2, Math.round(1.8 * sc));  // bigger flame cells so the jets read clearly
+  const ox = snap(x - (sprite.grid[0].length * epx) / 2);
+  const oy = snap(y - (sprite.grid.length * epx) / 2);
+  const fps = Math.max(2, 1.8 * sc);              // bigger flame cells so the jets read clearly
   const topY = oy + 1 * epx;
-  ENEMY_NOZZLES.forEach((col, idx) => {
+  nozzles.forEach((col, idx) => {
     const phase = t * 0.4 + idx * 1.3 + x * 0.04;
     const flick = Math.sin(phase);
-    const len = Math.round(1 + (flick * 0.5 + 0.5) * 1.5); // short flame
-    const cx = Math.round(ox + col * epx - fps / 2);
+    const len = Math.round((1 + (flick * 0.5 + 0.5) * 1.5) * thrust); // short flame
+    const cx = ox + col * epx - fps / 2;
     for (let i = 0; i < len; i++) {
       if (i >= len - 1 && Math.sin(phase * 2.1 + i) < 0) continue;
       const yy = topY - (i + 1) * fps;
       const f = i / len;
       ctx.fillStyle = f < 0.18 ? EFLAME.core : f < 0.6 ? EFLAME.mid : EFLAME.deep;
-      ctx.fillRect(cx, yy, fps, fps);
+      fillPx(ctx, cx, yy, fps, fps);
     }
   });
 }
@@ -829,19 +1268,38 @@ function drawJet(ctx: CanvasRenderingContext2D, x: number, y: number, sc: number
   drawFlames(ctx, x, y, sc, t, moving);
   drawSprite(ctx, JET_SPRITE, x, y, Math.max(1, 1.5 * sc));
 }
-function drawEnemy(ctx: CanvasRenderingContext2D, x: number, y: number, t: number, sc: number): void {
-  const bob = Math.sin(t*0.05 + x*0.1) * 1.5 * sc;
-  drawEnemyThrusters(ctx, x, y + bob, sc, t);
-  drawSprite(ctx, ENEMY_SPRITE, x, y + bob, Math.max(0.5, 0.8 * sc));
+function drawEnemy(ctx: CanvasRenderingContext2D, e: Enemy, dy: number, t: number, sc: number): void {
+  // Holding formation they bob; in a dive the thrusters open up instead.
+  const diving = e.mode !== "form";
+  const bob = diving ? 0 : Math.sin(t*0.05 + (e.orbit ?? e.x*0.1)) * 1.5 * sc;
+  const y = e.y + dy + bob;
+  drawEnemyThrusters(ctx, e.x, y, sc, t, e.kind, diving ? 2.4 : 1);
+  const { frames } = KINDS[e.kind];
+  drawSprite(ctx, e.flashT>0 ? GUNSHIP_WHITE : frames[Math.floor(t/FAN_TURN)%frames.length], e.x, y, Math.max(0.5, 0.8 * sc));
 }
 
 // Boss render metrics — shared by draw + hit/fire logic so they stay in sync.
 const BOSS_PX = (sc: number): number => Math.max(2, 3.6 * sc);
 const BOSS_COLS = 56, BOSS_ROWS = 64;
 const CORE_CHARGE = 55;    // beam charge-up (telegraph) frames
-const BEAM_TIME = 120;     // ~2s beam (boss freezes)
+const BEAM_TIME = 120;     // ~2s beam
 const INVULN = 60;         // player i-frames after any hit (beam can't drain all lives)
+const SHIP_DEATH_TOTAL = 55;   // frames the scene holds while your ship breaks apart
 const PART2_IMMUNE = 300;  // 5s @ 60fps: shielded the instant bar 1 empties, while the forced beam plays
+
+// The three beams, in boss pixels from its centre: where each starts, and half
+// its width. The warning, the beam and the damage all read this, so what you
+// see is exactly what hits.
+const BEAM_LANES = [
+  { dx:-25, dy:-4, hw:2 },   // left cannon
+  { dx: 25, dy:-4, hw:2 },   // right cannon
+  { dx:  0, dy:14, hw:3 },   // centre barrel
+];
+const BEAM_SWEEP = 0.32;     // share of the screen's width the boss crosses while firing
+const BEAM_RAMP = 24;        // frames the sweep takes to reach full speed, so you can fall in step with it
+const BEAM_COOL: [number, number] = [3, 4.5];   // seconds between beams, picked at random
+const BEAM_SIDE_CD = 40;     // frames between cannon salvos while the beam fires
+const CANNON_FRAMES = 63;    // how long a side-cannon bolt takes to come down to your line, on any screen
 
 // Boss death: three parts (centre, left, right) go off in a stagger rather
 // than all at once - each is a growing spark, then a held fireball, then it
@@ -865,9 +1323,8 @@ const BOSS_NOZZLES: Nozzle[] = [
 
 function drawBossThrusters(ctx: CanvasRenderingContext2D, x: number, y: number, t: number, sc: number): void {
   const bp = BOSS_PX(sc);
-  const ox = Math.round(x - BOSS_COLS*bp/2);
-  const oy = Math.round(y - BOSS_ROWS*bp/2);
-  const ps = Math.ceil(bp);
+  const ox = snap(x - BOSS_COLS*bp/2);
+  const oy = snap(y - BOSS_ROWS*bp/2);
   BOSS_NOZZLES.forEach((nz, idx)=>{
     const phase = t*0.45 + idx*1.7;                 // staggered flicker per nozzle
     const flick = Math.sin(phase);
@@ -881,7 +1338,7 @@ function drawBossThrusters(ctx: CanvasRenderingContext2D, x: number, y: number, 
       const w = f<0.5 ? 3 : f<0.8 ? 2 : 1;          // taper toward the tip
       const start = (3 - w) >> 1;
       for(let k=0;k<w;k++){
-        ctx.fillRect(ox + nz.cells[start+k]*bp, yy, ps, ps);
+        fillPx(ctx, ox + nz.cells[start+k]*bp, yy, bp, bp);
       }
     }
   });
@@ -931,24 +1388,21 @@ function drawMothership(ctx: CanvasRenderingContext2D, x: number, y: number, hp:
 // top empties, then drains for the rest of the fight (overdrive - beam, fires
 // alongside the cannons). A thin divider (not a second border) keeps the two
 // rows readable as distinct "lives" without it reading as two separate bars.
-function drawBossBar(ctx: CanvasRenderingContext2D, W: number, hp: number, maxHp: number, sc: number, immune: boolean): void {
-  const barW = Math.min(200*sc, W*0.5), rowH = 7*sc, barH = rowH*2;
-  const x0 = W/2 - barW/2, barTop = 22*sc, row2Top = barTop + rowH;
+function drawBossBar(ctx: CanvasRenderingContext2D, W: number, hud: Hud, hp: number, maxHp: number, sc: number, immune: boolean): void {
+  const barW = hud.barW, rowH = 7*sc, barH = rowH*2;
+  const x0 = W/2 - barW/2, barTop = hud.score, row2Top = barTop + rowH;
   const half = maxHp/2;
   const f1 = Math.max(0, Math.min(1, (hp-half)/half));   // 100% -> 50%
   const f2 = Math.max(0, Math.min(1, hp/half));           // 50% -> 0% (pinned full above 50%)
   ctx.save();
-  ctx.textAlign="center"; ctx.textBaseline="top";
-  ctx.font=`${Math.round(11*sc)}px ${FONT}`;
   // The boss sits high enough that its upward thrusters reach this strip, so
   // the group gets a dark backing to stay legible over whatever is behind it.
-  const padX = 10*sc, padY = 5*sc;
-  const panelW = Math.max(barW, ctx.measureText("FINAL BOSS").width) + padX*2;
+  const padX = BAR_PAD*sc, padY = 5*sc;
+  const panelW = Math.max(barW, textW("FINAL BOSS", hud.small)) + padX*2;
   const panelBottom = barTop + barH;
   ctx.fillStyle = "rgba(5,10,26,0.72)";
-  ctx.fillRect(W/2 - panelW/2, 8*sc - padY, panelW, panelBottom - 8*sc + padY*2);
-  ctx.fillStyle="#caa24a";
-  ctx.fillText("FINAL BOSS", W/2, 8*sc);
+  ctx.fillRect(W/2 - panelW/2, hud.label - padY, panelW, panelBottom - hud.label + padY*2);
+  drawText(ctx, "FINAL BOSS", W/2, hud.label, hud.small, "#caa24a", "center");
 
   ctx.fillStyle="#23232c"; ctx.fillRect(x0, barTop, barW, barH);
   ctx.fillStyle="#a23cdb"; ctx.fillRect(x0, barTop, barW*f1, rowH);
@@ -968,29 +1422,52 @@ function bossPart(f: number): BossPart {
     ? { idx:1, name:"SIDE CANNONS", sideCD:32, beam:false, color:"#a23cdb" }
     : { idx:2, name:"OVERDRIVE",    sideCD:22, beam:true,  color:"#ff7a2b" };
 }
+// The beam columns for where the boss is right now, down to the bottom edge.
+function beamLanes(m: Mothership, sc: number, H: number): Rect[] {
+  const bp = BOSS_PX(sc);
+  return BEAM_LANES.map(l=>({ x: m.x + (l.dx-l.hw)*bp, y: m.y + l.dy*bp, w: l.hw*2*bp, h: H - (m.y + l.dy*bp) }));
+}
 
-// Thin orange warning column that widens + a building core flash as charge -> 1
-function drawBeamTelegraph(ctx: CanvasRenderingContext2D, cx: number, originY: number, H: number, sc: number, charge: number): void {
-  const w = (1.5 + charge*5) * sc;
+// Thin orange warning column that widens to the beam's true width + a building core flash as charge -> 1
+function drawBeamTelegraph(ctx: CanvasRenderingContext2D, lane: Rect, sc: number, charge: number): void {
+  const cx = lane.x + lane.w/2, w = lane.w*(0.2 + charge*0.8);
   ctx.save();
   ctx.fillStyle = `rgba(255,110,40,${0.12 + charge*0.45})`;
-  ctx.fillRect(cx - w, originY, w*2, H - originY);
+  ctx.fillRect(cx - w/2, lane.y, w, lane.h);
   const fr = Math.max(1, charge*9*sc);
-  const g = ctx.createRadialGradient(cx, originY, 1, cx, originY, fr);
+  const g = ctx.createRadialGradient(cx, lane.y, 1, cx, lane.y, fr);
   g.addColorStop(0, `rgba(255,240,200,${charge})`); g.addColorStop(1, "rgba(255,120,40,0)");
-  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, originY, fr, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, lane.y, fr, 0, Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+// Chevrons running through the two gaps while the core charges: the way they
+// point is the way the beams (and the gaps with them) are about to sweep.
+function drawSweepArrows(ctx: CanvasRenderingContext2D, m: Mothership, H: number, sc: number, t: number, charge: number): void {
+  const bp = BOSS_PX(sc), cell = 3*sc, top = m.y + BOSS_ROWS*bp/2;
+  ctx.save();
+  ctx.fillStyle = "#ffd27a";
+  for(const side of [-1, 1]) for(let row=0; row<3; row++){
+    const cy = top + (H-top)*(0.18 + row*0.3);
+    for(let i=0; i<3; i++){
+      const lit = (Math.floor(t/6) - i) % 3 === 0;             // a pulse running along the row
+      ctx.globalAlpha = Math.min(1, charge*2.5) * (lit ? 0.95 : 0.3);
+      const cx = m.x + side*12.5*bp + m.dir*(i-1)*12*sc;
+      for(let k=-2; k<=2; k++) fillPx(ctx, cx + m.dir*(1-Math.abs(k))*cell - cell/2, cy + k*cell, cell, cell);
+    }
+  }
   ctx.restore();
 }
 
 // Sustained beam: layered orange column, white-hot center, origin flare
-function drawBeam(ctx: CanvasRenderingContext2D, cx: number, originY: number, H: number, _sc: number, t: number, hw: number): void {
-  const halfW = hw;
+function drawBeam(ctx: CanvasRenderingContext2D, lane: Rect, t: number): void {
+  const cx = lane.x + lane.w/2, halfW = lane.w/2, originY = lane.y, h = lane.h;
   const fl = 1 + Math.sin(t*0.9)*0.08 + Math.sin(t*2.3)*0.04;
   ctx.save();
-  ctx.fillStyle = "rgba(255,106,31,0.5)";   ctx.fillRect(cx - halfW*fl, originY, halfW*2*fl, H - originY);
-  ctx.fillStyle = "rgba(255,154,43,0.85)";  ctx.fillRect(cx - halfW*0.62, originY, halfW*1.24, H - originY);
-  ctx.fillStyle = "rgba(255,210,122,0.9)";  ctx.fillRect(cx - halfW*0.4, originY, halfW*0.8, H - originY);
-  ctx.fillStyle = "rgba(255,250,240,0.95)"; ctx.fillRect(cx - halfW*0.2, originY, halfW*0.4, H - originY);
+  ctx.fillStyle = "rgba(255,106,31,0.5)";   ctx.fillRect(cx - halfW*fl, originY, halfW*2*fl, h);
+  ctx.fillStyle = "rgba(255,154,43,0.85)";  ctx.fillRect(cx - halfW*0.62, originY, halfW*1.24, h);
+  ctx.fillStyle = "rgba(255,210,122,0.9)";  ctx.fillRect(cx - halfW*0.4, originY, halfW*0.8, h);
+  ctx.fillStyle = "rgba(255,250,240,0.95)"; ctx.fillRect(cx - halfW*0.2, originY, halfW*0.4, h);
   const fr = halfW*1.7;
   const g = ctx.createRadialGradient(cx, originY, 1, cx, originY, fr);
   g.addColorStop(0, "rgba(255,255,255,0.95)"); g.addColorStop(0.45, "rgba(255,154,43,0.6)"); g.addColorStop(1, "rgba(255,106,31,0)");
@@ -1037,39 +1514,73 @@ function drawBossDeathPart(ctx: CanvasRenderingContext2D, cx: number, cy: number
   }
 }
 
-function makeWave(wave: number, W: number, H: number, sc: number, mobile: boolean): Enemy[] {
-  const cols=Math.min(4+wave, mobile?5:8);
-  const rows=Math.min(1+wave,3);
-  const spacingX=Math.min(62*sc,(W-80)/cols);
-  const startX=(W-spacingX*(cols-1))/2;
-  const startY = mobile ? H*0.12 : H*0.22;
-  return Array.from({length:rows*cols},(_,i)=>({
-    x:startX+(i%cols)*spacingX,
-    y:startY+Math.floor(i/cols)*52*sc,
-    w:28*sc, h:20*sc, alive:true,
-  }));
+// ── Waves ─────────────────────────────────────────────────────────────────
+// Sizes a wave's formation for the window it's in. Also re-run on a resize.
+function fitFormation(s: GameState): void {
+  const { rows, rowGap, ring } = WAVES[s.wave-1], f = s.form;
+  const cols = ring ? ring.rx*2/COL_GAP + 1 : (rows[0].length+1)/2;
+  f.gap = Math.min(COL_GAP*s.sc, (s.W-80)/cols);
+  // Wave 1 keeps its original proportions. The later formations stretch with
+  // the screen, so on a phone they hang as far down it as they do on a desktop.
+  f.unit = s.wave===1 ? s.sc : s.pace;
+  f.top = s.H*(s.wave>1 ? 0.15 : s.mobile ? 0.12 : 0.22);
+  f.depth = (ring ? ring.ry*2 : (rows.length-1)*rowGap)*f.unit;
+}
+// Where an enemy's place in the formation is right now.
+function slotOf(s: GameState, e: Enemy): { x: number; y: number } {
+  const f = s.form, ring = WAVES[s.wave-1].ring;
+  if(e.orbit === null || !ring) return { x: f.x + e.col*f.gap, y: f.y + e.row*f.unit };
+  const a = e.orbit + f.t*ring.spin;
+  return { x: f.x + Math.cos(a)*ring.rx*f.gap/COL_GAP, y: f.y + (1 + Math.sin(a))*ring.ry*f.unit };
+}
+function holdFormation(s: GameState): void {
+  s.enemies.forEach(e=>{ if(e.alive && e.mode==="form") Object.assign(e, slotOf(s, e)); });
+}
+function startWave(s: GameState, wave: number): void {
+  const { rows, rowGap, ring, diveCD } = WAVES[wave-1];
+  const enlist = (ch: string, col: number, row: number, orbit: number | null): Enemy[] => {
+    const kind = KIND_OF[ch];
+    // Gunships start their clocks apart so two of them don't fire as one.
+    return kind ? [{ kind, x:0, y:0, alive:true, hp:KINDS[kind].hp, col, row, orbit, mode:"form", vx:0, vy:0, cd:col<0 ? GUNSHIP_CD/2 : GUNSHIP_CD, flashT:0 }] : [];
+  };
+  const inset = ring ? ring.ry - (rows.length-1)*rowGap/2 : 0;   // the block sits in the middle of its ring
+  s.wave = wave;
+  s.form = { x:s.W/2, y:0, top:0, depth:0, gap:0, unit:0, dir:1, t:0, regroupT:0 };
+  fitFormation(s);
+  s.form.y = s.form.top;
+  s.enemies = [
+    ...rows.flatMap((line, r)=>[...line].flatMap((ch, c)=>enlist(ch, (c - (line.length-1)/2)/2, inset + r*rowGap, null))),
+    ...(ring ? [...ring.kinds].flatMap((ch, i)=>enlist(ch, 0, 0, i/ring.kinds.length*Math.PI*2)) : []),
+  ];
+  holdFormation(s);
+  s.enemyFireCD = 60; s.diveCD = diveCD;
 }
 
 function initGame(W: number, H: number, mobile: boolean): GameState {
   const sc = scaleFor(W, H, mobile);
-  const playerY = gameplayShipY(H, sc, mobile);
-  return {
-    t:0, sc, mobile, W, H,
-    player:{ x:W/2, y:playerY, w:28*sc, h:28*sc, vx:0, hitT:0 },
+  const s: GameState = {
+    t:0, sc, pace:paceFor(H), mobile, W, H,
+    player:{ x:W/2, y:gameplayShipY(H, sc, mobile), w:28*sc, vx:0, hitT:0 },
     bullets:[], enemyBullets:[],
-    enemies:makeWave(1,W,H,sc,mobile),
-    mothership:{ x:W/2, y: 170*sc, w:BOSS_COLS*BOSS_PX(sc), h:BOSS_ROWS*BOSS_PX(sc), hp:30, maxHp:30, vx:1.5*sc*SPEED, sideCD:0, coreCD:Math.floor(rand(5,7)*60), chargeT:0, beamT:0, immuneT:0 },
-    phase:"title", wave:1, score:0, lives:MAX_LIVES, enemyDir:1,
-    fireCD:0, enemyFireCD:60, bossFireCD:90,
+    enemies:[], form:{ x:0, y:0, top:0, depth:0, gap:0, unit:0, dir:1, t:0, regroupT:0 },
+    mothership:{ x:W/2, y:170*sc, dir:1, hp:30, maxHp:30, sideCD:0, coreCD:0, chargeT:0, beamT:0, immuneT:0 },
+    phase:"title", wave:1, lives:MAX_LIVES,
+    score:0, streak:0, runT:0, livesBonus:0, speedBonus:0, newBest:false,
+    fireCD:0, enemyFireCD:0, diveCD:0,
     introT: START_TOTAL_FRAMES,
-    particles:[],
+    particles:[], popups:[],
     stars:Array.from({length:80},()=>({x:rand(0,W),y:rand(0,H),size:rand(1,2.5),b:rand(0.3,1)})),
-    waveMsg:0,
-    overStart:0, endSel:0,
+    alert:"", alertT:0,
+    overT:0, endSel:0,
     startSeed: Math.random(),
-    bossDeathT: 0,
+    deathT:0, bossDeathT:0,
   };
+  startWave(s, 1);
+  return s;
 }
+
+// How close to a side wall the boss's centre may get.
+const bossMargin = (sc: number): number => BOSS_COLS*BOSS_PX(sc)*0.5 + 6;
 
 // Re-fit a live run to a new box. Positions move proportionally and sizes
 // follow the new scale, so a phone's URL bar collapsing (or a window resize,
@@ -1078,28 +1589,69 @@ function rescale(s: GameState, W: number, H: number, mobile: boolean): void {
   if(s.W === W && s.H === H && s.mobile === mobile) return;   // nothing moved
   const rx = s.W > 0 ? W/s.W : 1, ry = s.H > 0 ? H/s.H : 1;
   const sc = scaleFor(W, H, mobile);
-  s.sc = sc; s.mobile = mobile; s.W = W; s.H = H;
+  const f = s.form;
+  // How much of its way down the formation has covered: that carries over, not
+  // its y, or a rotation could drop a tall formation straight onto your line.
+  const sunk = (f.y - f.top) / (gameplayShipY(s.H, s.sc, s.mobile) - f.top - f.depth || 1);
+  s.sc = sc; s.pace = paceFor(H); s.mobile = mobile; s.W = W; s.H = H;
 
   const p = s.player;
-  p.x = Math.max(14*sc, Math.min(W-14*sc, p.x*rx));
-  p.w = 28*sc; p.h = 28*sc;
+  p.w = 28*sc;
+  p.x = Math.max(p.w/2, Math.min(W-p.w/2, p.x*rx));
 
-  s.enemies.forEach(e=>{ e.x*=rx; e.y*=ry; e.w=28*sc; e.h=20*sc; if(e.homeX!=null) e.homeX*=rx; });
-  s.bullets.forEach(b=>{ b.x*=rx; b.y*=ry; b.w=4*sc; b.h=14*sc; });
-  s.enemyBullets.forEach(b=>{
-    b.x*=rx; b.y*=ry;
-    if(b.vx!=null) b.vx*=rx; if(b.vy!=null) b.vy*=ry; if(b.r!=null) b.r*=rx;
-  });
+  if(s.wave <= WAVES.length){
+    fitFormation(s);
+    f.x *= rx;
+    f.y = f.top + sunk*(gameplayShipY(H, sc, mobile) - f.top - f.depth);
+    s.enemies.forEach(e=>{ e.x*=rx; e.y*=ry; e.vx*=rx; e.vy*=ry; });
+    holdFormation(s);
+  }
+  s.bullets.forEach(b=>{ b.x*=rx; b.y*=ry; });
+  s.enemyBullets.forEach(b=>{ b.x*=rx; b.y*=ry; b.vx*=rx; b.vy*=ry; });
   s.particles.forEach(pt=>{ pt.x*=rx; pt.y*=ry; });
+  s.popups.forEach(pp=>{ pp.x*=rx; pp.y*=ry; });
 
-  const m = s.mothership;
-  m.x = Math.max(0, Math.min(W, m.x*rx));
+  const m = s.mothership, margin = bossMargin(sc);
+  m.x = Math.max(margin, Math.min(W-margin, m.x*rx));
   m.y = 170*sc;
-  m.w = BOSS_COLS*BOSS_PX(sc); m.h = BOSS_ROWS*BOSS_PX(sc);
-  m.vx = (m.vx < 0 ? -1 : 1) * 1.5*sc*SPEED;
 
   // Stars are decorative and uniformly random, so respreading beats stretching.
   s.stars = Array.from({length:80},()=>({x:rand(0,W),y:rand(0,H),size:rand(1,2.5),b:rand(0.3,1)}));
+}
+
+// The first wave's intro runs its own two-beat sequence (the title dissolves,
+// then the ship slides into firing position) instead of the plain "GET READY"
+// every later one uses. The sim and the draw pass both read it from here.
+function startIntro(s: GameState): { on: boolean; elapsed: number; dissolving: boolean; dissolve: number } {
+  const on = s.wave===1 && s.introT>0 && !VISUAL_PAUSE;
+  const elapsed = on ? START_TOTAL_FRAMES - s.introT : 0;
+  return { on, elapsed, dissolving: on && elapsed<START_DISSOLVE_FRAMES, dissolve: on ? Math.min(1, elapsed/START_DISSOLVE_FRAMES) : 1 };
+}
+
+// ── Hit areas ─────────────────────────────────────────────────────────────
+// The ship as two boxes around its centre, fuselage and wings, in units. It
+// used to be one 28x28 box, which was half empty space - 71% of the front of
+// it - so shots that visibly missed still cost a heart.
+const SHIP_BOXES: Rect[] = [
+  { x:-4.5, y:-13, w:9,  h:27 },
+  { x:-14,  y:7,   w:28, h:7 },
+];
+function hitsShip(s: GameState, r: Rect): boolean {
+  const { player:p, sc } = s;
+  return SHIP_BOXES.some(b=>overlap(r, { x:p.x+b.x*sc, y:p.y+b.y*sc, w:b.w*sc, h:b.h*sc }));
+}
+function enemyBox(e: Enemy, sc: number): Rect {
+  const { hw, hh } = KINDS[e.kind];
+  return { x:e.x-hw*sc, y:e.y-hh*sc, w:hw*2*sc, h:hh*2*sc };
+}
+// Shots reach back over the ground they covered this frame, so on a very tall
+// screen, where they're fastest, they can't step over something thin.
+function shotBox(b: Bullet, sc: number, speed: number): Rect {
+  return { x:b.x-2*sc, y:b.y-7*sc, w:4*sc, h:Math.max(14*sc, speed) };
+}
+function boltBox(b: EnemyBullet, sc: number): Rect {
+  const h = Math.max(6*sc, b.vy);
+  return { x:b.x-3*sc, y:b.y+3*sc-h, w:6*sc, h };
 }
 
 export default function InvadersGame(){
@@ -1108,8 +1660,9 @@ export default function InvadersGame(){
   const stateRef = useRef<GameState | null>(null);
   const animRef = useRef<number>(0);
   const keysRef = useRef<Record<string, boolean>>({});
-  const touchState = useRef<{ active: boolean; x: number | null }>({ active: false, x: null });
+  const touchState = useRef<{ active: boolean; x: number }>({ active: false, x: 0 });
   const endBtnsRef = useRef<EndButtons | null>(null);   // YES/NO hit areas, set while drawing
+  const bestRef = useRef<number | null>(null);          // best score; read from storage on first use
   const [dims, setDims] = useState<Dims>(initialDims);
   const [previewWave, setPreviewWave] = useState<number>(1); // 1,2,3 = waves, 4 = boss
   const sfxRef = useRef<Sfx>(makeSfx());
@@ -1133,7 +1686,8 @@ export default function InvadersGame(){
     stateRef.current = s;
   },[dims]);
 
-  // Abandon the run and go back to the title screen (the end screen's NO).
+  // Abandon the run and go back to the title screen (the end screen's NO, or
+  // its countdown running out).
   const toTitle = useCallback((): void => {
     const {W,H,mobile}=dims;
     stateRef.current = initGame(W,H,mobile);   // initGame already opens on "title"
@@ -1142,7 +1696,7 @@ export default function InvadersGame(){
   // Commit the end-screen choice: YES replays, NO returns to the title.
   const confirmEnd = useCallback((): void => {
     const s = stateRef.current;
-    if(!s) return;
+    if(!s || s.overT < END_GUARD) return;
     if(s.endSel === 0) restart(); else toTitle();
   },[restart, toTitle]);
 
@@ -1157,6 +1711,16 @@ export default function InvadersGame(){
     else if(s.phase === "dead" || s.phase === "won") confirmEnd();
   },[confirmEnd]);
 
+  // A click or tap on an end screen only counts when it lands on YES or NO, so
+  // a stray one can't restart the run out from under you.
+  const pickEnd = useCallback((x: number, y: number): void => {
+    const s = stateRef.current, b = endBtnsRef.current;
+    if(!s || !b) return;
+    const inside = (r: Rect): boolean => x>=r.x && x<=r.x+r.w && y>=r.y && y<=r.y+r.h;
+    if(inside(b.yes)){ s.endSel = 0; startRun(); }
+    else if(inside(b.no)){ s.endSel = 1; startRun(); }
+  },[startRun]);
+
   // Mouse clicks on the container. Touch is deliberately ignored here because
   // the canvas's touchstart handler owns it — pointerdown fires first, and
   // letting both act would run the choice twice.
@@ -1166,16 +1730,11 @@ export default function InvadersGame(){
     const s = stateRef.current, canvas = canvasRef.current;
     if(s && canvas && (s.phase === "dead" || s.phase === "won")){
       const rect = canvas.getBoundingClientRect();
-      const x = (e.clientX - rect.left) * (canvas.width/rect.width);
-      const y = (e.clientY - rect.top) * (canvas.height/rect.height);
-      const b = endBtnsRef.current;
-      const inside = (r: Rect): boolean => x>=r.x && x<=r.x+r.w && y>=r.y && y<=r.y+r.h;
-      if(b && inside(b.yes)){ s.endSel = 0; startRun(); }
-      else if(b && inside(b.no)){ s.endSel = 1; startRun(); }
-      return;                                // a click off the options does nothing
+      pickEnd((e.clientX - rect.left) * (s.W/rect.width), (e.clientY - rect.top) * (s.H/rect.height));
+      return;
     }
     startRun();
-  },[startRun]);
+  },[startRun, pickEnd]);
 
   useEffect(()=>{
     // Measure the container, not the window. A window `resize` listener never
@@ -1185,11 +1744,13 @@ export default function InvadersGame(){
     if(!el) return;
     const apply = (): void => {
       const r = el.getBoundingClientRect();
-      const W = Math.round(r.width), H = Math.round(r.height);
-      if(W === 0 || H === 0) return;                  // not laid out yet; wait
+      const next = dimsFor(r.width, r.height);
+      if(next.W === 0 || next.H === 0) return;        // not laid out yet; wait
       // Return the SAME object when nothing changed so React bails out — an
       // always-new object re-ran the whole game effect on every spurious resize.
-      setDims(prev => (prev.W===W && prev.H===H) ? prev : dimsFor(W,H));
+      // The density counts too: dragging the window to another monitor, or
+      // zooming, can change it without changing the box.
+      setDims(prev => (Object.keys(next) as (keyof Dims)[]).every(k => prev[k] === next[k]) ? prev : next);
     };
     apply();
     // Belt and braces: ResizeObserver covers container/iframe layout, the window
@@ -1211,21 +1772,19 @@ export default function InvadersGame(){
     if(!VISUAL_PAUSE) return;  // dev tool only — must not touch live game state on resize
     const s = stateRef.current;
     if(!s) return;
-    const {W,H,mobile}=dims;
-    if(previewWave <= 3){
+    if(previewWave <= WAVES.length){
       s.phase = "waves";
-      s.wave = previewWave;
-      s.enemies = makeWave(previewWave, W, H, s.sc, mobile);
-      s.enemyDir = 1;
+      startWave(s, previewWave);
     } else {
       s.phase = "boss";
       s.enemies = [];
       s.mothership.hp = s.mothership.maxHp;
     }
+    s.introT = 0;
   },[previewWave, dims]);
 
   useEffect(()=>{
-    const {W,H,mobile}=dims;
+    const {W,H,mobile,touch,dpr}=dims;
     // Build the run once; later size changes re-fit it rather than restarting.
     const existing = stateRef.current;
     if(existing) rescale(existing, W, H, mobile);
@@ -1237,12 +1796,12 @@ export default function InvadersGame(){
       keysRef.current[e.code] = e.type === "keydown";
       if(e.type === "keydown"){
         sfxRef.current.unlock();          // audio needs a user gesture once
+        // A key still held from the fight auto-repeats into the end screen,
+        // where it used to restart the run before the score could be read.
+        if(e.repeat) return;
         if(e.code === "KeyM") toggleMute();
         // On an end screen the arrows move the YES/NO selection instead of the
-        // ship. Both axes select — desktop lays the options out left/right,
-        // mobile stacks them top/bottom, and either input device might be
-        // present on either layout (a phone with a keyboard, a narrow desktop
-        // window), so all four arrows just mean "previous / next option".
+        // ship. All four work: they just mean "previous / next option".
         const st = stateRef.current;
         if(st && (st.phase === "dead" || st.phase === "won")){
           if(e.code === "ArrowLeft"  || e.code === "KeyA" || e.code === "ArrowUp")   st.endSel = 0;
@@ -1254,40 +1813,46 @@ export default function InvadersGame(){
     // If focus leaves mid-hold (alt-tab, click outside the iframe) the matching
     // keyup never fires and the key stays stuck "down" forever — release all keys.
     const onBlur = (): void => { keysRef.current = {}; touchState.current.active = false; };
+    const onVisibility = (): void => { onBlur(); sfxRef.current.setHidden(document.hidden); };
     window.addEventListener("keydown",onKey);
     window.addEventListener("keyup",onKey);
     window.addEventListener("blur",onBlur);
-    document.addEventListener("visibilitychange",onBlur);
+    document.addEventListener("visibilitychange",onVisibility);
     // The artifact iframe needs focus before it receives key events.
     containerRef.current?.focus();
 
     const ctx = canvas.getContext("2d")!;
+    // Resizing a canvas resets its state, so this has to follow every size change.
+    DPR = dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = false;
 
+    const at = (t: Touch): { x: number; y: number } => {
+      const rect=canvas.getBoundingClientRect();
+      return { x:(t.clientX - rect.left)*(W/rect.width), y:(t.clientY - rect.top)*(H/rect.height) };
+    };
+    // Follow the finger that has been down longest. A second one landing or
+    // lifting changes nothing; only the last one leaving lets go of the ship.
+    // targetTouches, so a thumb on the speaker button doesn't steer.
+    const steer = (e: TouchEvent): void => {
+      const t = e.targetTouches[0];
+      if(t) touchState.current = { active:true, x:at(t).x };
+      else touchState.current.active = false;
+    };
     const onTouchStart = (e: TouchEvent): void => {
       e.preventDefault();
-      const rect=canvas.getBoundingClientRect();
-      const scaleX = canvas.width/rect.width, scaleY = canvas.height/rect.height;
-      const tx = (e.touches[0].clientX - rect.left)*scaleX;
-      const ty = (e.touches[0].clientY - rect.top)*scaleY;
       const st = stateRef.current;
       if(st && (st.phase === "dead" || st.phase === "won")){
-        // On an end screen a tap only counts when it lands on YES or NO, so a
-        // stray tap can't restart the run out from under you.
-        const b = endBtnsRef.current;
-        const inside = (r: Rect): boolean => tx>=r.x && tx<=r.x+r.w && ty>=r.y && ty<=r.y+r.h;
-        if(b && inside(b.yes)){ st.endSel = 0; startRun(); }
-        else if(b && inside(b.no)){ st.endSel = 1; startRun(); }
+        // The finger that just landed: another may still be down from the fight.
+        const tap = at(e.changedTouches[0]);
+        pickEnd(tap.x, tap.y);
         return;
       }
       startRun();
-      touchState.current={ active:true, x:tx };
+      steer(e);
     };
-    const onTouchMove = (e: TouchEvent): void => {
-      e.preventDefault();
-      const rect=canvas.getBoundingClientRect();
-      touchState.current.x = (e.touches[0].clientX - rect.left)*(canvas.width/rect.width);
-    };
-    const onTouchEnd = (e: TouchEvent): void => { e.preventDefault(); touchState.current.active = false; };
+    const onTouchMove = (e: TouchEvent): void => { e.preventDefault(); if(touchState.current.active) steer(e); };
+    const onTouchEnd = onTouchMove;
 
     canvas.addEventListener("touchstart",onTouchStart,{passive:false});
     canvas.addEventListener("touchmove",onTouchMove,{passive:false});
@@ -1295,20 +1860,261 @@ export default function InvadersGame(){
     canvas.addEventListener("touchcancel", onTouchEnd, { passive: false });
 
 
-    function addParticles(x: number, y: number, color: string, n = 10): void {
-      const s = stateRef.current;
-      if (!s) return;
+    function addParticles(s: GameState, x: number, y: number, color: string, n = 10): void {
       for(let i=0;i<n;i++) s.particles.push({x,y,vx:rand(-4,4),vy:rand(-5,1),life:1,color,size:rand(3,7)});
+    }
+    // A shot at the ship, or at a point `off` px to the side of it.
+    function aim(s: GameState, x: number, y: number, speed: number, off: number, color: string): void {
+      const a = Math.atan2(s.player.y-y, s.player.x+off-x);
+      s.enemyBullets.push({ x, y, vx:Math.cos(a)*speed, vy:Math.max(1.2*s.pace, Math.sin(a)*speed), color });
+    }
+    // Shots still in the air when a fight is won burn out: they used to fly on
+    // and could end the run after the boss was already destroyed.
+    function clearShots(s: GameState): void {
+      s.enemyBullets.forEach(b=>addParticles(s, b.x, b.y, b.color, 2));
+      s.enemyBullets = [];
+    }
+    function award(s: GameState, pts: number): number {
+      const won = pts*multiplier(s.streak);
+      s.score += won; s.streak++;
+      return won;
+    }
+    // Every way of losing a heart goes through here, so they all grant the same
+    // i-frames, break the streak, sound the same and end the run the same way.
+    // Returns whether a heart was actually lost.
+    function hurt(s: GameState): boolean {
+      const p = s.player;
+      if(p.hitT>0 || s.deathT>0 || s.bossDeathT>0) return false;
+      s.lives--; s.streak=0; p.hitT=INVULN;
+      addParticles(s, p.x, p.y, "#00cfff", 12);
+      if(s.lives<=0){
+        // Ship breaks apart into blue pixels on the killing blow - same burst
+        // technique as an enemy grunt's death, just the ship's blue.
+        addParticles(s, p.x, p.y, "#00cfff", 20);
+        s.deathT=1; s.mothership.chargeT=0; s.mothership.beamT=0;
+        sfxRef.current.explode(2);
+      } else sfxRef.current.hurt();
+      return true;
+    }
+    function endRun(s: GameState, won: boolean): void {
+      s.phase = won ? "won" : "dead";
+      s.overT = 0; s.endSel = 0;
+      if(won){
+        s.livesBonus = s.lives*LIFE_BONUS;
+        s.speedBonus = Math.max(0, PAR_SECS - Math.floor(s.runT/60))*SPEED_BONUS;
+        s.score += s.livesBonus + s.speedBonus;
+      }
+      const best = bestRef.current ?? loadBest();
+      s.newBest = s.score > best;
+      bestRef.current = Math.max(best, s.score);
+      if(s.newBest) saveBest(s.score);
+      if(won) sfxRef.current.win(); else sfxRef.current.lose();
+    }
+    function moveDebris(s: GameState): void {
+      s.particles=s.particles.filter(pt=>pt.life>0);
+      s.particles.forEach(pt=>{pt.x+=pt.vx;pt.y+=pt.vy;pt.vy+=0.2;pt.life-=0.03;});
+      s.popups=s.popups.filter(pp=>pp.life>0);
+      s.popups.forEach(pp=>{pp.y-=0.5*s.sc;pp.life-=0.025;});
+      if(s.alertT>0) s.alertT--;
+    }
+
+    function updateWave(s: GameState): void {
+      const { sc, pace } = s, p=s.player, f=s.form, spec=WAVES[s.wave-1], sfx=sfxRef.current;
+      const alive=s.enemies.filter(e=>e.alive);
+      const espd=4*pace*SPEED;
+      f.t++;
+
+      // ── Descent drive ── the whole formation moves as ONE rigid block:
+      // uniform side-to-side march that bounces at the walls + a steady sink toward you.
+      const step=spec.march*sc*driftFor(mobile)*SPEED;
+      f.x+=f.dir*step;
+      if(f.regroupT>0){ f.regroupT--; f.y+=(f.top-f.y)*0.12; }
+      else f.y+=(p.y-f.top-f.depth)/(spec.sinkSecs*60);
+      // Divers count too: their places have to stay on screen to come back to.
+      // Turning toward the open side, rather than just flipping, is what stops a
+      // resize from pinning the formation against a wall.
+      const xs=alive.map(e=>slotOf(s,e).x);
+      const atLeft=Math.min(...xs)<40, atRight=Math.max(...xs)>W-40;
+      if(atLeft||atRight){ f.dir=atLeft?1:-1; f.x+=f.dir*step*2; }
+      holdFormation(s);
+      const formed=alive.filter(e=>e.mode==="form");
+
+      s.enemyFireCD--;
+      if(s.enemyFireCD<=0){
+        if(formed.length){
+          const e=formed[Math.floor(Math.random()*formed.length)];
+          s.enemyBullets.push({ x:e.x, y:e.y+10*sc, vx:rand(-0.5,0.5)*sc, vy:espd, color:"#ff4455" }); sfx.enemyShoot();
+        }
+        s.enemyFireCD=spec.fireCD;
+      }
+
+      // ── Divers ── take turns leaving the formation: a hop up and outward, then
+      // a swoop at the ship, off the bottom edge and back in from the top.
+      if(spec.diveCD>0 && --s.diveCD<=0){
+        const ready=formed.filter(e=>e.kind==="diver");
+        if(ready.length && f.regroupT<=0){
+          const e=ready[Math.floor(Math.random()*ready.length)];
+          e.mode="dive"; e.cd=36;
+          e.vx=(e.x<p.x?-1:1)*DIVE_VX*sc*SPEED; e.vy=-1.6*pace*SPEED;
+          sfx.dive();
+        }
+        // Quicker as the wave thins out, so the last few don't just hang there.
+        s.diveCD=Math.round(spec.diveCD*(0.5+0.5*alive.length/s.enemies.length));
+      }
+      alive.forEach(e=>{
+        if(e.flashT>0) e.flashT--;
+        if(e.mode==="dive"){
+          if(e.y<p.y-DIVE_COMMIT*pace){
+            const top=DIVE_VX*sc*SPEED, want=Math.max(-top, Math.min(top, (p.x-e.x)*0.06));
+            e.vx+=(want-e.vx)*0.07;
+          }
+          e.vy=Math.min(DIVE_VY*pace*SPEED, e.vy+0.15*pace*SPEED);
+          e.x=Math.max(16*sc, Math.min(W-16*sc, e.x+e.vx)); e.y+=e.vy;
+          if(--e.cd===0){ aim(s, e.x, e.y+10*sc, espd*1.1, 0, "#ffb35a"); sfx.enemyShoot(); }
+          if(e.y>H+20*sc){ e.mode="return"; e.x=slotOf(s,e).x; e.y=-20*sc; }
+        } else if(e.mode==="return"){
+          const to=slotOf(s,e), dx=to.x-e.x, dy=to.y-e.y, d=Math.hypot(dx,dy), v=3.6*pace*SPEED;
+          if(d<=v) e.mode="form";
+          else { e.x+=dx/d*v; e.y+=dy/d*v; }
+        } else if(e.kind==="gunship" && --e.cd<=0){
+          GUNSHIP_GUNS.forEach(g=>aim(s, e.x+g.dx*sc, e.y+g.dy*sc, espd*0.8, g.off*sc, "#c98bff"));
+          sfx.enemyShoot(); e.cd=GUNSHIP_CD;
+        }
+      });
+
+      const bspd=9*pace*SPEED;
+      s.bullets=s.bullets.filter(b=>{
+        const shot=shotBox(b,sc,bspd);
+        const e=s.enemies.find(en=>en.alive && overlap(shot,enemyBox(en,sc)));
+        if(!e) return true;
+        const kind=KINDS[e.kind];
+        if(--e.hp>0){ e.flashT=4; addParticles(s,b.x,b.y,"#ffd27a",3); sfx.hit(); return false; }
+        e.alive=false;
+        addParticles(s,e.x,e.y,"#ff3366",kind.debris); sfx.explode(kind.boom);
+        s.popups.push({ x:e.x, y:e.y, text:String(award(s, kind.pts*(e.mode==="dive"?DIVE_BONUS:1))), life:1 });
+        return false;
+      });
+
+      // Ramming costs a heart and destroys the enemy, for no points.
+      const rammer=p.hitT<=0 ? s.enemies.find(e=>e.alive && hitsShip(s,enemyBox(e,sc))) : undefined;
+      if(rammer){ rammer.alive=false; addParticles(s,rammer.x,rammer.y,"#ff3366"); sfx.explode(0); hurt(s); }
+      // Breach — an enemy getting past your line costs a heart, and the formation
+      // pulls back up to try again. (It used to end the run on the spot, however
+      // many hearts were left and without saying why.)
+      if(f.regroupT<=0 && s.enemies.some(e=>e.alive && e.mode==="form" && e.y>p.y)){
+        f.regroupT=REGROUP;
+        s.alert=hurt(s) ? "BREACH! -1 LIFE" : "BREACH!"; s.alertT=100;
+      }
+
+      if(s.deathT===0 && s.enemies.every(e=>!e.alive)){
+        clearShots(s);
+        if(s.wave<WAVES.length){ startWave(s, s.wave+1); s.introT=WAVE_INTRO; }
+        else {
+          const m=s.mothership;
+          s.wave++; s.phase="boss"; s.introT=BOSS_INTRO;
+          m.sideCD=30; m.coreCD=Math.floor(rand(...BEAM_COOL)*60);
+        }
+      }
+    }
+
+    // Start charging. The sweep goes toward the ship, unless it would run into
+    // that wall partway and the other side has more room: turning around
+    // mid-sweep would make liars of the arrows.
+    function chargeBeam(s: GameState): void {
+      const m=s.mothership, margin=bossMargin(s.sc);
+      const room=(d: number): number => d>0 ? W-margin-m.x : m.x-margin;
+      const dir=s.player.x>=m.x ? 1 : -1;
+      m.dir=room(dir)>=BEAM_SWEEP*W || room(dir)>=room(-dir) ? dir : -dir;
+      m.chargeT=CORE_CHARGE; m.beamT=0;
+    }
+
+    function updateBoss(s: GameState): void {
+      const { sc, pace } = s, p=s.player, m=s.mothership, sfx=sfxRef.current;
+      const bp=BOSS_PX(sc);
+
+      if(s.bossDeathT>0){
+        // Boss is destroyed - no more movement/cannons/beam, just the
+        // staggered spark -> fireball -> dissipate sequence per part, then
+        // hand off to the win screen once the last part has finished.
+        s.bossDeathT++;
+        for(let i=0;i<BOSS_DEATH_PARTS;i++){
+          const localT = s.bossDeathT - i*BOSS_DEATH_PART_GAP;
+          if(localT === BOSS_DEATH_SPARK) sfx.explode(2);        // lands as the spark turns into a fireball
+          if(localT === BOSS_DEATH_SPARK+BOSS_DEATH_FIREBALL+1){
+            const px = m.x + (i===0 ? 0 : i===1 ? -40*sc : 40*sc);
+            addParticles(s, px, m.y, "#ff3366", 14);   // dissipates red, like an enemy grunt
+          }
+        }
+        if(s.bossDeathT > BOSS_DEATH_TOTAL) endRun(s, true);
+        return;
+      }
+
+      if(m.immuneT>0) m.immuneT--;
+      const part=bossPart(m.hp/m.maxHp);
+
+      // ── Movement ── drifts wall to wall; holds still while it charges, so the
+      // lanes you're shown are the lanes that fire; then sweeps them sideways.
+      const margin=bossMargin(sc);
+      if(m.beamT>0) m.x+=m.dir*(BEAM_SWEEP*W/BEAM_TIME)*Math.min(1,(BEAM_TIME-m.beamT)/BEAM_RAMP);
+      else if(m.chargeT<=0) m.x+=m.dir*1.5*sc*driftFor(mobile)*SPEED;
+      if(m.x>W-margin){ m.x=W-margin; m.dir=-1; }
+      else if(m.x<margin){ m.x=margin; m.dir=1; }
+
+      // Hitbox locked to the central body so the arms don't take unfair hits.
+      const body: Rect={ x:m.x-13*bp, y:m.y-27*bp, w:26*bp, h:54*bp };
+      const bspd=9*pace*SPEED;
+      s.bullets=s.bullets.filter(b=>{
+        if(m.hp<=0 || !overlap(shotBox(b,sc,bspd),body)) return true;
+        if(m.immuneT>0){
+          addParticles(s,b.x,b.y,"#8fa0c0",3); sfx.deflect();   // harmless deflect - shielded, no damage/score
+          return false;
+        }
+        const wasBar1 = m.hp > m.maxHp*0.5;
+        m.hp--; addParticles(s,b.x,b.y,part.color,5); sfx.hit(); award(s,BOSS_HIT);
+        // Bar 1 (the first health bar) just emptied - force the overdrive
+        // beam immediately instead of waiting on the usual coreCD roll,
+        // and shield the boss for PART2_IMMUNE frames while it plays out.
+        if(wasBar1 && m.hp>0 && m.hp<=m.maxHp*0.5){ m.immuneT = PART2_IMMUNE; chargeBeam(s); }
+        // Kick off the staged death sequence instead of an instant cut to
+        // the win screen - drawBossDeathPart/the s.bossDeathT>0 branch
+        // above take it from here.
+        if(m.hp<=0){
+          s.bossDeathT=1; m.chargeT=0; m.beamT=0; clearShots(s);
+          s.score+=BOSS_KILL; s.popups.push({ x:m.x, y:m.y, text:String(BOSS_KILL), life:1.6 });
+        }
+        return false;
+      });
+      if(s.bossDeathT>0) return;
+
+      // ── Side cannons (both parts) ── aimed red bolts, less often while the beam draws their power
+      m.sideCD--;
+      if(m.sideCD<=0){
+        [-25,25].forEach(dx=>aim(s, m.x+dx*bp, m.y-4*bp, (p.y-m.y)/CANNON_FRAMES, 0, "#ff5a4a"));
+        sfx.enemyShoot();   // one cue for the salvo, not one per barrel
+        m.sideCD=m.beamT>0 ? BEAM_SIDE_CD : part.sideCD;
+      }
+
+      // ── Overdrive beam (Part 2, <50% HP) ── charge telegraph, then a ~2s triple beam
+      if(!part.beam) return;
+      if(m.beamT>0){
+        m.beamT--;
+        if(beamLanes(m,sc,H).some(lane=>hitsShip(s,lane))) hurt(s);   // INVULN(60) within BEAM_TIME(120) => up to 2 lives per beam
+        if(m.beamT<=0) m.coreCD=Math.floor(rand(...BEAM_COOL)*60);
+      } else if(m.chargeT>0){
+        m.chargeT--;
+        if(m.chargeT<=0){ m.beamT=BEAM_TIME; addParticles(s,m.x,m.y+14*bp,"#ff9a2b",26); }
+      } else {
+        m.coreCD--;
+        if(m.coreCD<=0) chargeBeam(s);
+      }
     }
 
     // One simulation tick. Every speed and cooldown in here is expressed in
     // frames at 60Hz, so `frame()` below is responsible for calling this at a
     // fixed 60Hz regardless of the display's actual refresh rate.
-    function step(): void {
-      const s = stateRef.current;
-      if (!s) return;
-      const keys = keysRef.current;
-      const {sc,mobile}=s;
+    function update(s: GameState): void {
+      const { sc, pace } = s, p=s.player, m=s.mothership, sfx=sfxRef.current;
+      const keys = keysRef.current, finger = touchState.current;
       s.t++;
       // BGM plays only on the entry screen - cuts out the instant a run
       // starts, including through "GAME START" and every later wave's "GET
@@ -1317,352 +2123,205 @@ export default function InvadersGame(){
       // phase flip's bgmWanted=false raced it - moot now that BGM isn't
       // meant to survive the tap anyway: unlock() still arms audio for SFX
       // either way, and a title revisited later has ctx already running.)
-      sfxRef.current.setBgmWanted(s.phase==="title");
+      sfx.setBgmWanted(s.phase==="title");
+      sfx.setBeam(s.phase!=="boss" ? "off" : m.beamT>0 ? "fire" : m.chargeT>0 ? "charge" : "off");
 
-      // Title screen: no ship, no waves, no HUD — just the wordmark over the starfield.
-      if(s.phase==="title"){
-        drawTitleScreen(ctx, W, H, sc, s.t, s.stars, mobile);
-        return;
-      }
-
-      // Both endings share one screen and one countdown; only the wordmark,
-      // palette and stat rows differ.
+      if(s.phase==="title") return;
       if(s.phase==="dead" || s.phase==="won"){
-        const won = s.phase==="won";
-        // Wall-clock, not frame count: the countdown is user-visible, so it must
-        // read 15s on a 120Hz display too.
-        // overStart doubles as a once-guard, so the cue can't retrigger every frame.
-        if(s.overStart===0){ s.overStart = performance.now(); s.endSel = 0; if(won) sfxRef.current.win(); else sfxRef.current.lose(); }
-        const elapsed = (performance.now() - s.overStart)/1000;
-        const secsLeft = Math.max(0, Math.ceil(GAMEOVER_SECS - elapsed));
-        const scoreStr = String(s.score).padStart(SCORE_DIGITS,"0");
-        endBtnsRef.current = drawResultScreen(ctx, W, H, sc, s.t, s.stars, mobile, won
-          ? { lines:["MISSION","COMPLETE"], fill:WIN_FILL, edge:WIN_EDGE, sel:s.endSel, secsLeft,
-              stats:[["SCORE", scoreStr], ["LIVES LEFT", String(Math.max(0, s.lives))]] }
-          : { lines:["GAME","OVER"], fill:OVER_FILL, edge:OVER_EDGE, sel:s.endSel, secsLeft,
-              stats:[["SCORE", scoreStr], ["REACHED", s.wave > 3 ? "FINAL BOSS" : `WAVE ${s.wave}`]] });
-        // Timing out is the same as choosing YES.
-        if(elapsed >= GAMEOVER_SECS) restart();
+        // Counted in ticks, which stop while the tab is hidden: the clock can't
+        // run out on a score you haven't seen. It ends on the title screen, not
+        // in another run, or an unattended game plays (and loses) itself forever.
+        if(++s.overT >= GAMEOVER_SECS*60) toTitle();
+        return;
+      }
+      if(s.deathT>0){
+        // Everything holds still while the ship breaks apart, then GAME OVER.
+        moveDebris(s);
+        if(++s.deathT > SHIP_DEATH_TOTAL) endRun(s, false);
         return;
       }
 
-      const inIntro = (s.introT > 0) || VISUAL_PAUSE;
-      if(s.introT > 0){ s.introT--; }
+      const inIntro = s.introT>0 || VISUAL_PAUSE;
+      if(s.introT>0) s.introT--;
+      const intro = startIntro(s);
 
-      // The very first wave's intro runs its own two-beat sequence (dissolve,
-      // then a short slide into firing position) instead of the plain
-      // "GET READY" every later wave/boss intro uses. Computed once here so
-      // the sim step and the draw pass below read the same numbers.
-      const isStartTransition = s.wave===1 && s.introT>0 && !VISUAL_PAUSE;
-      const startElapsed = isStartTransition ? START_TOTAL_FRAMES - s.introT : 0;
-      const inDissolvePhase = isStartTransition && startElapsed < START_DISSOLVE_FRAMES;
-      const dissolveProgress = isStartTransition ? Math.min(1, startElapsed/START_DISSOLVE_FRAMES) : 1;
-
-      const p=s.player;
-      const spd=5*sc*SPEED;
-      if(inDissolvePhase){
+      if(intro.dissolving){
         p.y = shipRestY(H, sc, mobile);         // static at the title screen's spot
-      } else if(isStartTransition){
+      } else if(intro.on){
         // Eases down into the firing position over the last START_SLIDE_FRAMES
         // once the dissolve/blink is done - "the press enter to start space".
-        const slideT = Math.min(1, (startElapsed-START_DISSOLVE_FRAMES)/START_SLIDE_FRAMES);
+        const slideT = Math.min(1, (intro.elapsed-START_DISSOLVE_FRAMES)/START_SLIDE_FRAMES);
         const from = shipRestY(H, sc, mobile), to = gameplayShipY(H, sc, mobile);
         p.y = from + (to-from)*slideT;
       } else {
         p.y = gameplayShipY(H, sc, mobile);
       }
-      const prevX = p.x;
 
-      // Pointer steering — touch on mobile, mouse on desktop — eases the ship toward the cursor.
-      if(touchState.current.active && touchState.current.x !== null){
-        const targetX = Math.max(p.w/2, Math.min(W-p.w/2, touchState.current.x));
-        p.x += (targetX - p.x) * 0.30;
-      }
+      // Touch eases the ship toward the finger; keys move it at a fixed speed.
+      const prevX = p.x, spd=5*sc*SPEED;
+      if(finger.active) p.x += (Math.max(p.w/2, Math.min(W-p.w/2, finger.x)) - p.x) * 0.30;
       if(keys["ArrowLeft"]||keys["KeyA"]) p.x=Math.max(p.w/2,p.x-spd);
       if(keys["ArrowRight"]||keys["KeyD"]) p.x=Math.min(W-p.w/2,p.x+spd);
+      p.vx = p.x-prevX;
 
-      // Fire while a control is held — touch on mobile, or a move/fire key on desktop.
+      // Fire while a control is held, whichever kind it is: a tablet or a phone
+      // on its side uses the desktop layout, but is still played by touch.
       // (Releasing everything stops the shooting.)
       const moveHeld = keys["ArrowLeft"]||keys["ArrowRight"]||keys["KeyA"]||keys["KeyD"];
-      const firing = mobile ? touchState.current.active : (moveHeld||keys["Space"]||keys["ArrowUp"]);
+      const firing = finger.active||moveHeld||keys["Space"]||keys["ArrowUp"];
       s.fireCD--;
       if(firing && s.fireCD<=0 && !inIntro){
-        s.bullets.push({x:p.x,y:p.y-20*sc,w:4*sc,h:14*sc}); s.fireCD = Math.round(14/SPEED);
-        sfxRef.current.shoot();
+        s.bullets.push({x:p.x,y:p.y-20*sc}); s.fireCD = Math.round(14/SPEED);
+        sfx.shoot();
       }
 
-      const bspd=9*sc*SPEED, espd=4*sc*SPEED;
-      s.bullets=s.bullets.filter(b=>{b.y-=bspd; return b.y>-20;});
-      s.enemyBullets=s.enemyBullets.filter(b=>{ b.x+=b.vx||0; b.y+=(b.vy!=null?b.vy:espd); return b.y<H+40 && b.y>-40 && b.x>-40 && b.x<W+40; });
-
+      const bspd=9*pace*SPEED;
+      s.bullets=s.bullets.filter(b=>{ b.y-=bspd; return b.y>-20; });
+      s.enemyBullets=s.enemyBullets.filter(b=>{ b.x+=b.vx; b.y+=b.vy; return b.y<H+40 && b.y>-40 && b.x>-40 && b.x<W+40; });
       if(p.hitT>0) p.hitT--;
+
+      // Your shots land before theirs do, so taking the last enemy down with
+      // your last heart counts as a win.
+      if(!inIntro){
+        if(s.bossDeathT===0) s.runT++;
+        if(s.phase==="waves") updateWave(s); else updateBoss(s);
+      }
       s.enemyBullets=s.enemyBullets.filter(b=>{
-        const br=b.r||3*sc;
-        if(overlap({x:b.x-br,y:b.y-br,w:br*2,h:br*2},{x:p.x-14*sc,y:p.y-14*sc,w:28*sc,h:28*sc})){
-          if(p.hitT<=0){
-            addParticles(p.x,p.y,"#00cfff",12); s.lives--; p.hitT=INVULN;
-            // Ship breaks apart into blue pixels on the killing blow - same
-            // burst technique as an enemy grunt's death, just the ship's blue.
-            if(s.lives<=0){ addParticles(p.x,p.y,"#00cfff",20); s.phase="dead"; }
-          }
-          return false;
-        }
-        return true;
+        if(!hitsShip(s,boltBox(b,sc))) return true;
+        hurt(s); return false;
       });
+      moveDebris(s);
+    }
 
-      if(!inIntro && s.phase==="waves"){
-        s.enemyFireCD--;
-        if(s.enemyFireCD<=0){
-          const alive=s.enemies.filter(e=>e.alive);
-          if(alive.length){ const e=alive[Math.floor(Math.random()*alive.length)]; s.enemyBullets.push({x:e.x,y:e.y+10*sc,vx:rand(-0.5,0.5)*sc}); sfxRef.current.enemyShoot(); }
-          s.enemyFireCD=Math.max(25,60-s.wave*5);
-        }
-        const alive=s.enemies.filter(e=>e.alive);
-        // ── Descent drive (1-grid) ── the whole formation moves as ONE rigid block:
-        // uniform side-to-side march that bounces at the walls + a steady sink toward you.
-        const stepX=(0.9+s.wave*0.15)*sc*(mobile?0.6:1)*SPEED;
-        const descend=(0.24+s.wave*0.05)*sc*(mobile?0.85:1)*SPEED;
-        alive.forEach(e=>{ e.x+=s.enemyDir*stepX; e.y+=descend; });
-        const hitWall=alive.some(e=>e.x>W-40||e.x<40);
-        if(hitWall){ s.enemyDir*=-1; alive.forEach(e=>{ e.x+=s.enemyDir*stepX*2; }); }
+    function render(s: GameState): void {
+      const { sc } = s, p=s.player, m=s.mothership;
 
-        // breach — an enemy slipping past your line ends the run
-        if(alive.some(e=>e.y>p.y)){ s.lives=0; addParticles(p.x,p.y,"#00cfff",20); s.phase="dead"; }
-
-        if(alive.some(e=>overlap({x:e.x-11*sc,y:e.y-8*sc,w:22*sc,h:16*sc},{x:p.x-14*sc,y:p.y-14*sc,w:28*sc,h:28*sc}))){
-          s.lives=0; addParticles(p.x,p.y,"#00cfff",20); s.phase="dead";
-        }
-
-        s.bullets=s.bullets.filter(b=>{
-          for(let e of s.enemies){
-            if(!e.alive) continue;
-            if(overlap({x:b.x-2*sc,y:b.y-7*sc,w:4*sc,h:14*sc},{x:e.x-11*sc,y:e.y-8*sc,w:22*sc,h:16*sc})){
-              e.alive=false; addParticles(e.x,e.y,"#ff3366"); s.score+=10; return false;
-            }
-          }
-          return true;
-        });
-        if(s.enemies.every(e=>!e.alive)){
-          s.wave++;
-          if(s.wave>3){ s.phase="boss"; s.enemyBullets=[]; s.introT=120; s.bossDeathT=0; s.mothership.sideCD=30; s.mothership.coreCD=Math.floor(rand(5,7)*60); s.mothership.chargeT=0; s.mothership.beamT=0; s.mothership.immuneT=0; }
-          else{ s.enemies=makeWave(s.wave,W,H,sc,mobile); s.enemyDir=1; s.waveMsg=90; s.introT=90; }
-        }
+      // Title screen: no ship, no waves, no HUD — just the wordmark over the starfield.
+      if(s.phase==="title"){
+        drawTitleScreen(ctx, W, H, sc, s.t, s.stars, mobile, touch);
+        return;
+      }
+      // Both endings share one screen and one countdown; only the wordmark,
+      // palette and stat rows differ.
+      if(s.phase==="dead" || s.phase==="won"){
+        const pad4 = (n: number): string => String(n).padStart(SCORE_DIGITS,"0");
+        const secsLeft = Math.ceil(GAMEOVER_SECS - s.overT/60);
+        const best: Array<[string, string]> = s.newBest ? [] : [["BEST", pad4(bestRef.current ?? 0)]];
+        endBtnsRef.current = drawResultScreen(ctx, W, H, sc, s.stars, mobile, touch, s.phase==="won"
+          ? { lines:["MISSION","COMPLETE"], fill:WIN_FILL, edge:WIN_EDGE, sel:s.endSel, secsLeft, newBest:s.newBest,
+              stats:[["LIVES LEFT", `${s.lives} +${s.livesBonus}`], ["SPEED BONUS", `+${s.speedBonus}`], ["SCORE", pad4(s.score)], ...best] }
+          : { lines:["GAME","OVER"], fill:OVER_FILL, edge:OVER_EDGE, sel:s.endSel, secsLeft, newBest:s.newBest,
+              stats:[["SCORE", pad4(s.score)], ["REACHED", s.wave > WAVES.length ? "FINAL BOSS" : `WAVE ${s.wave}`], ...best] });
+        return;
       }
 
-      if(!inIntro && s.phase==="boss"){
-        const m=s.mothership;
-        const bp=BOSS_PX(sc);
-
-        if(s.bossDeathT>0){
-          // Boss is destroyed - no more movement/cannons/beam, just the
-          // staggered spark -> fireball -> dissipate sequence per part, then
-          // hand off to the win screen once the last part has finished.
-          s.bossDeathT++;
-          for(let i=0;i<BOSS_DEATH_PARTS;i++){
-            const localT = s.bossDeathT - i*BOSS_DEATH_PART_GAP;
-            if(localT === BOSS_DEATH_SPARK+BOSS_DEATH_FIREBALL+1){
-              const px = m.x + (i===0 ? 0 : i===1 ? -40*sc : 40*sc);
-              addParticles(px, m.y, "#ff3366", 14);   // dissipates red, like an enemy grunt
-            }
-          }
-          if(s.bossDeathT > BOSS_DEATH_TOTAL) s.phase="won";
-          // Everything else (particle physics, waveMsg) is handled by the
-          // general post-block update below, same as every other phase.
-        } else {
-
-        const margin=BOSS_COLS*bp*0.5 + 6;
-        if(m.immuneT>0) m.immuneT--;
-        if(m.beamT<=0){ m.x+=m.vx; if(m.x>W-margin||m.x<margin) m.vx*=-1; }  // freeze while the beam fires
-
-        const part=bossPart(m.hp/m.maxHp);
-        const muzzleY=m.y+14*bp;                 // center barrel muzzle
-        const sidePod=25*bp, sideY=m.y-4*bp;     // red side-cannon muzzles
-
-        // ── Side cannons (both parts) ── aimed red bolts; silenced while the beam fires
-        m.sideCD--;
-        if(m.beamT<=0 && m.sideCD<=0){
-          [-sidePod,sidePod].forEach(px=>{
-            const ox=m.x+px, oy=sideY;
-            const ang=Math.atan2(p.y-oy, p.x-ox);
-            s.enemyBullets.push({ x:ox, y:oy, vx:Math.cos(ang)*espd*0.9, vy:Math.max(1.2*sc, Math.sin(ang)*espd*0.9), r:3*sc, color:"#ff5a4a" });
-          });
-          sfxRef.current.enemyShoot();   // one cue for the salvo, not one per barrel
-          m.sideCD=part.sideCD;
-        }
-
-        // ── Overdrive beam (Part 2, <50% HP) ── charge telegraph, then a ~2s triple beam; boss frozen
-        if(part.beam){
-          if(m.beamT>0){
-            m.beamT--;
-            const inC=Math.abs(p.x-m.x)<3*bp && p.y>muzzleY;
-            const inL=Math.abs(p.x-(m.x-sidePod))<2*bp && p.y>sideY;
-            const inR=Math.abs(p.x-(m.x+sidePod))<2*bp && p.y>sideY;
-            if((inC||inL||inR) && p.hitT<=0){
-              addParticles(p.x,p.y,"#00cfff",12); s.lives--; p.hitT=INVULN;
-              if(s.lives<=0){ addParticles(p.x,p.y,"#00cfff",20); s.phase="dead"; }
-            }  // INVULN(60) within BEAM_TIME(120) => up to 2 lives per beam
-            if(m.beamT<=0) m.coreCD=Math.floor(rand(6,9)*60);
-          } else if(m.chargeT>0){
-            m.chargeT--;
-            if(m.chargeT<=0){ m.beamT=BEAM_TIME; addParticles(m.x,muzzleY,"#ff9a2b",26); }
-          } else {
-            m.coreCD--;
-            if(m.coreCD<=0) m.chargeT=CORE_CHARGE;
-          }
-        } else { m.chargeT=0; m.beamT=0; }
-
-        // Hitbox locked to the central body so the arms don't take unfair hits.
-        const hbW=26*bp, hbH=54*bp;
-        s.bullets=s.bullets.filter(b=>{
-          if(overlap({x:b.x-2*sc,y:b.y-7*sc,w:4*sc,h:14*sc},{x:m.x-hbW/2,y:m.y-hbH/2,w:hbW,h:hbH})){
-            if(m.immuneT>0){
-              addParticles(b.x,b.y,"#8fa0c0",3);   // harmless deflect - shielded, no damage/score
-              return false;
-            }
-            const wasBar1 = m.hp > m.maxHp*0.5;
-            m.hp--; addParticles(b.x,b.y,part.color,5); s.score+=5;
-            // Bar 1 (the first health bar) just emptied - force the overdrive
-            // beam immediately instead of waiting on the usual coreCD roll,
-            // and shield the boss for PART2_IMMUNE frames while it plays out.
-            if(wasBar1 && m.hp>0 && m.hp<=m.maxHp*0.5){
-              m.immuneT = PART2_IMMUNE;
-              m.chargeT = CORE_CHARGE;
-              m.beamT = 0;
-            }
-            // Kick off the staged death sequence instead of an instant cut to
-            // the win screen - drawBossDeathPart/the s.bossDeathT>0 branch
-            // above take it from here.
-            if(m.hp<=0) s.bossDeathT=1;
-            return false;
-          }
-          return true;
-        });
-
-        }
-      }
-
-      s.particles=s.particles.filter(pt=>pt.life>0);
-      s.particles.forEach(pt=>{pt.x+=pt.vx;pt.y+=pt.vy;pt.vy+=0.2;pt.life-=0.03;});
-      if(s.waveMsg>0) s.waveMsg--;
-
-      // ── Draw ──
+      const intro = startIntro(s);
       ctx.fillStyle="#050a1a"; ctx.fillRect(0,0,W,H);
       drawStarfield(ctx, H, sc, s.t, s.stars);
 
+      // Later waves and the boss fly in from above while "GET READY" is up.
+      const entry = s.wave>1 && !VISUAL_PAUSE ? s.introT/(s.phase==="boss" ? BOSS_INTRO : WAVE_INTRO) : 0;
+      const dy = -entry*entry*H*0.7;
       // Held back until the title's fully dissolved - the formation "enters"
       // once the wordmark is out of the way, instead of sitting there behind it.
-      if(s.phase==="waves" && !inDissolvePhase) s.enemies.forEach(e=>{ if(e.alive) drawEnemy(ctx,e.x,e.y,s.t,sc); });
-      if(((s.phase as Phase)==="boss"||(s.phase as Phase)==="won")&&s.mothership.hp>0){
-        const m=s.mothership, bp=BOSS_PX(sc);
-        const muzzleY=m.y+14*bp, sidePod=25*bp, sideY=m.y-4*bp;
-        drawMothership(ctx,m.x,m.y,m.hp,m.maxHp,s.t,sc,0);
-        if(m.chargeT>0){
-          const tch=1-m.chargeT/CORE_CHARGE;
-          drawBeamTelegraph(ctx,m.x,muzzleY,H,sc,tch);
-          drawBeamTelegraph(ctx,m.x-sidePod,sideY,H,sc,tch);
-          drawBeamTelegraph(ctx,m.x+sidePod,sideY,H,sc,tch);
+      if(s.phase==="waves" && !intro.dissolving){
+        const draw = (e: Enemy): void => drawEnemy(ctx,e,dy,s.t,sc), alive = s.enemies.filter(e=>e.alive);
+        alive.filter(e=>e.mode==="form").forEach(draw);
+        alive.filter(e=>e.mode!=="form").forEach(draw);      // on top, so a dive is never hidden behind the formation
+      }
+      if(s.phase==="boss" && m.hp>0){
+        const charge = m.chargeT>0 ? 1-m.chargeT/CORE_CHARGE : 0;
+        drawMothership(ctx,m.x,m.y+dy,m.hp,m.maxHp,s.t,sc,charge);
+        if(charge>0){
+          beamLanes(m,sc,H).forEach(lane=>drawBeamTelegraph(ctx,lane,sc,charge));
+          drawSweepArrows(ctx,m,H,sc,s.t,charge);
         }
       }
       if(s.bossDeathT>0){
-        const m=s.mothership;
         for(let i=0;i<BOSS_DEATH_PARTS;i++){
           const px = m.x + (i===0 ? 0 : i===1 ? -40*sc : 40*sc);
           drawBossDeathPart(ctx, px, m.y, sc, s.t, s.bossDeathT - i*BOSS_DEATH_PART_GAP);
         }
       }
-      const isMoving = Math.abs(p.x - prevX) > 0.5;
       const blink = p.hitT>0 && Math.floor(s.t/3)%2===0;
-      if(s.lives>0 && !blink) drawJet(ctx,p.x,p.y,sc,s.t,isMoving);
+      if(s.lives>0 && !blink) drawJet(ctx,p.x,p.y,sc,s.t,Math.abs(p.vx)>0.5);
       // triple beam drawn over the player so a caught ship reads as "in the beam"
-      if((s.phase as Phase)==="boss" && s.mothership.beamT>0){
-        const m=s.mothership, bp=BOSS_PX(sc);
-        const muzzleY=m.y+14*bp, sidePod=25*bp, sideY=m.y-4*bp;
-        drawBeam(ctx,m.x-sidePod,sideY,H,sc,s.t,2*bp);
-        drawBeam(ctx,m.x+sidePod,sideY,H,sc,s.t,2*bp);
-        drawBeam(ctx,m.x,muzzleY,H,sc,s.t,3*bp);
-      }
+      if(s.phase==="boss" && m.beamT>0) beamLanes(m,sc,H).forEach(lane=>drawBeam(ctx,lane,s.t));
 
-      ctx.fillStyle="#00ffcc";
-      s.bullets.forEach(b=>{ ctx.shadowColor="#00ffcc"; ctx.shadowBlur=8; ctx.fillRect(b.x-2*sc,b.y-7*sc,4*sc,14*sc); });
-      s.enemyBullets.forEach(b=>{
-        const col=b.color||"#ff4455", r=b.r||3*sc;
-        ctx.fillStyle=col; ctx.shadowColor=col;
-        if(b.big){ ctx.shadowBlur=16; ctx.beginPath(); ctx.arc(b.x,b.y,r,0,Math.PI*2); ctx.fill(); }
-        else { ctx.shadowBlur=6; ctx.fillRect(b.x-r, b.y-r*2, r*2, r*4); }
-      });
+      // shadowBlur ignores the canvas transform, so it's scaled by hand
+      ctx.fillStyle="#00ffcc"; ctx.shadowColor="#00ffcc"; ctx.shadowBlur=8*DPR;
+      s.bullets.forEach(b=>fillPx(ctx, b.x-2*sc, b.y-7*sc, 4*sc, 14*sc));
+      ctx.shadowBlur=6*DPR;
+      s.enemyBullets.forEach(b=>{ ctx.fillStyle=b.color; ctx.shadowColor=b.color; fillPx(ctx, b.x-3*sc, b.y-6*sc, 6*sc, 12*sc); });
       ctx.shadowBlur=0;
 
       // particles
-      s.particles.forEach(pt=>{ ctx.globalAlpha=Math.max(0,pt.life); ctx.fillStyle=pt.color; ctx.fillRect(pt.x,pt.y,pt.size,pt.size); });
+      s.particles.forEach(pt=>{ ctx.globalAlpha=Math.max(0,pt.life); ctx.fillStyle=pt.color; fillPx(ctx,pt.x,pt.y,pt.size,pt.size); });
+      const hud=hudRows(W, sc), points=Math.min(letterPx(8*sc), hud.small);   // points never outgrow the labels
+      s.popups.forEach(pp=>{ ctx.globalAlpha=Math.max(0,Math.min(1,pp.life*2)); drawText(ctx, pp.text, pp.x, pp.y, points, "#ffe2a8", "center"); });
       ctx.globalAlpha=1;
 
       // The wordmark dissolves out block by block while the HUD dissolves in
-      // the same way, both driven by dissolveProgress (computed above, with
-      // isStartTransition/inDissolvePhase/startElapsed).
-      if(isStartTransition) drawTitleDissolve(ctx, W, H, mobile, s.startSeed, dissolveProgress);
+      // the same way, both driven by the intro's dissolve progress.
+      if(intro.on) drawTitleDissolve(ctx, W, H, mobile, s.startSeed, intro.dissolve);
 
       // ── HUD ──
-      const pad=12*sc;
-      ctx.textBaseline="top";
+      const pad=12*sc, scoreText=String(s.score).padStart(SCORE_DIGITS,"0");
       const drawHudContent = (): void => {
-        // Score — stacked label over zero-padded value (top-left), cleared past
-        // the speaker button, which is a DOM overlay pinned at the same padding.
-        const mbox = muteBox(sc);
-        const scoreX = mbox.left + mbox.size + Math.round(10*sc);
-        ctx.textAlign="left";
-        ctx.fillStyle="#5a6b88"; ctx.font=`${Math.round(10*sc)}px ${FONT}`;
-        ctx.fillText("SCORE:", scoreX, 8*sc);
-        ctx.fillStyle="#ffffff"; ctx.font=`${Math.round(16*sc)}px ${FONT}`;
-        ctx.fillText(String(s.score).padStart(SCORE_DIGITS,"0"), scoreX, 20*sc);
+        // Score — stacked label over zero-padded value (top-left)
+        drawText(ctx, "SCORE:", hud.scoreX, hud.label, hud.small, LABEL);
+        drawText(ctx, scoreText, hud.scoreX, hud.score, hud.big, "#ffffff");
+        // Multiplier, with a pip for each hit toward the next step
+        const mult = multiplier(s.streak), pips = mult===STREAK_MAX ? STREAK_STEP : s.streak%STREAK_STEP;
+        drawText(ctx, `x${mult}`, hud.scoreX, hud.mult, hud.small, mult>1 ? TITLE_FILL : LABEL);
+        const pipX = hud.scoreX + textW(`x${mult}`, hud.small) + 6*sc, pipY = hud.mult + LETTER*hud.small/2 - 2*sc;
+        for(let i=0;i<STREAK_STEP;i++){ ctx.fillStyle=i<pips ? TITLE_FILL : "#2a3a5a"; fillPx(ctx, pipX+i*6*sc, pipY, 4*sc, 4*sc); }
         // Wave — top-center. Replaces the old full-screen banner that covered the field.
-        ctx.textAlign="center";
         if(s.phase==="boss"){
           // The bar's own "FINAL BOSS" caption names the phase, so a wave label
           // here would just be a second thing in the same 20px of screen.
           // Held back during the intro so it doesn't overlap the GET READY blink.
-          if(s.introT<=0) drawBossBar(ctx, W, s.mothership.hp, s.mothership.maxHp, sc, s.mothership.immuneT>0);
+          if(s.introT<=0) drawBossBar(ctx, W, hud, m.hp, m.maxHp, sc, m.immuneT>0);
         } else {
-          ctx.fillStyle="#5a6b88"; ctx.font=`${Math.round(11*sc)}px ${FONT}`;
-          ctx.fillText(`WAVE ${s.wave}`, W/2, 8*sc);
+          drawText(ctx, `WAVE ${s.wave}`, W/2, hud.label, hud.small, LABEL, "center");
         }
         // Lives — label + red pixel hearts (top-right)
-        ctx.textAlign="right";
-        ctx.fillStyle="#5a6b88"; ctx.font=`${Math.round(10*sc)}px ${FONT}`;
-        ctx.fillText("LIVES", W-pad, 8*sc);
-        const hps=Math.max(1, Math.round(2*sc));
-        const hw=HEART[0].length*hps, hgap=Math.max(2,Math.round(4*sc));
+        drawText(ctx, "LIVES", W-pad, hud.label, hud.small, LABEL, "right");
+        const hps=Math.max(1, snap(2*sc));
+        const hw=HEART[0].length*hps, hgap=Math.max(2,snap(4*sc));
         const totalW=MAX_LIVES*hw+(MAX_LIVES-1)*hgap;
         let hx=W-pad-totalW;
         for(let i=0;i<MAX_LIVES;i++){
           const filled = i >= MAX_LIVES - Math.max(0,s.lives);  // empty left-to-right
-          drawHeart(ctx, hx, 22*sc, hps, filled ? "#ff3b56" : "#8a3a48", filled);
+          drawHeart(ctx, hx, hud.score, hps, filled ? "#ff3b56" : "#8a3a48", filled);
           hx+=hw+hgap;
         }
       };
-      if(isStartTransition){
+      if(intro.on){
         // A different seed offset than the title dissolve so the two random
         // patterns don't visibly correlate (same seed, disjoint cell ranges,
         // but no reason to leave it coincidental).
-        drawBlockReveal(ctx, W, Math.round(40*sc), sc, s.startSeed*1.618034+91, dissolveProgress, drawHudContent);
+        drawBlockReveal(ctx, W, Math.ceil(hud.bottom), sc, s.startSeed*1.618034+91, intro.dissolve, drawHudContent);
       } else {
         drawHudContent();
       }
-      ctx.textAlign="center";
-      if(inDissolvePhase){
+      if(intro.dissolving){
         // "GAME START" takes over the title screen's own prompt spot (same
         // position/size as "PRESS ENTER TO START"/"TAP TO START"), blinking
         // 3x over the dissolve - it's outside the HUD's reveal clip since
         // it's new content announcing itself, not something dissolving in.
-        if(Math.floor(startElapsed/(START_DISSOLVE_FRAMES/6))%2===0){
-          const gfpx = Math.round(13*sc);
-          ctx.fillStyle="#ffffff"; ctx.font=`${gfpx}px ${FONT}`;
-          ctx.fillText("GAME START", W/2, promptTopY(H, sc, mobile));
+        if(Math.floor(intro.elapsed/(START_DISSOLVE_FRAMES/6))%2===0){
+          drawLine(ctx, "GAME START", W/2, promptTopY(H, sc, mobile), Math.round(13*sc), "#ffffff", "center");
         }
-      } else if(!isStartTransition && s.introT>0 && !VISUAL_PAUSE && Math.floor(s.t/20)%2===0){
-        ctx.fillStyle=TITLE_FILL; ctx.font=`${Math.round(10*sc)}px ${FONT}`;
-        ctx.fillText("GET READY", W/2, 22*sc);
+      } else if(!intro.on && s.introT>0 && !VISUAL_PAUSE){
+        if(Math.floor(s.t/20)%2===0){
+          drawText(ctx, "GET READY", W/2, hud.score, hud.small, TITLE_FILL, "center");
+        }
+      } else if(s.alertT>0 && Math.floor(s.alertT/12)%2===0){
+        // Level with the score where it fits beside it, else on a line of its own.
+        const fits = W/2 - textW(s.alert, hud.small)/2 > hud.scoreX + textW(scoreText, hud.big) + 12*hud.small;
+        drawText(ctx, s.alert, W/2, fits ? hud.score : hud.bottom, hud.small, OVER_FILL, "center");
       }
-      ctx.textBaseline="alphabetic";
     }
 
     // ── Fixed-timestep driver ────────────────────────────────────────────────
@@ -1671,16 +2330,18 @@ export default function InvadersGame(){
     // the panel from ~60Hz to 120Hz the moment you touch the screen, so the game
     // visibly doubled speed mid-drag. Accumulate real elapsed time instead and
     // spend it in whole 60Hz ticks, which keeps every tuned constant valid.
+    // Drawing happens once per frame however many ticks that took.
     const STEP_MS = 1000/60;
     const MAX_CATCHUP = 3;     // cap so a long stall can't trigger a burst of ticks
-    let acc = 0, last = 0;
+    let acc = 0, last = 0, stale = true;   // stale: a resize just wiped the canvas
     function frame(now: number): void {
       if(last === 0) last = now;
       acc += Math.min(now - last, 250);   // clamp: returning from a background tab
       last = now;
       let ran = 0;
-      while(acc >= STEP_MS && ran < MAX_CATCHUP){ step(); acc -= STEP_MS; ran++; }
+      while(acc >= STEP_MS && ran < MAX_CATCHUP){ if(stateRef.current) update(stateRef.current); acc -= STEP_MS; ran++; }
       if(ran === MAX_CATCHUP) acc = 0;    // gave up catching up; drop the backlog
+      if((ran > 0 || stale) && stateRef.current){ render(stateRef.current); stale = false; }
       animRef.current = requestAnimationFrame(frame);
     }
     animRef.current = requestAnimationFrame(frame);
@@ -1690,13 +2351,13 @@ export default function InvadersGame(){
       window.removeEventListener("keydown",onKey);
       window.removeEventListener("keyup",onKey);
       window.removeEventListener("blur",onBlur);
-      document.removeEventListener("visibilitychange",onBlur);
+      document.removeEventListener("visibilitychange",onVisibility);
       canvas.removeEventListener("touchstart",onTouchStart);
       canvas.removeEventListener("touchmove",onTouchMove);
       canvas.removeEventListener("touchend",onTouchEnd);
       canvas.removeEventListener("touchcancel", onTouchEnd);
     };
-  },[dims, toggleMute, startRun, restart]);
+  },[dims, toggleMute, startRun, pickEnd, toTitle]);
 
   const navBtn: CSSProperties = { pointerEvents:"auto", width:46, height:46, borderRadius:10, border:"1px solid #3a4a6a", background:"rgba(16,26,46,0.9)", color:"#cdd9f0", fontSize:18, cursor:"pointer" };
 
@@ -1721,8 +2382,8 @@ export default function InvadersGame(){
          object, hence the dedicated rule here.) */}
       <style>{`.ci-viewport{width:100vw;width:100dvw;height:100vh;height:100dvh}`}</style>
       <div ref={containerRef} tabIndex={0} onPointerDown={handlePointerDown} className="ci-viewport"
-        style={{position:"relative", background:"#050a1a", touchAction:"none", overflow:"hidden", fontFamily:FONT, outline:"none"}}>
-        <canvas ref={canvasRef} width={dims.W} height={dims.H} style={{display:"block", width:"100%", height:"100%"}} />
+        style={{position:"relative", background:"#050a1a", touchAction:"none", overflow:"hidden", fontFamily:"monospace", outline:"none"}}>
+        <canvas ref={canvasRef} width={dims.bw} height={dims.bh} style={{display:"block", width:"100%", height:"100%"}} />
 
       {/* stopPropagation: pre-muting on the title screen must not also start the run */}
       <button onClick={toggleMute} style={muteBtn} aria-pressed={muted}
@@ -1740,11 +2401,11 @@ export default function InvadersGame(){
 
       {VISUAL_PAUSE && (
         <div style={{position:"absolute", left:0, right:0, bottom:18, display:"flex", justifyContent:"center", alignItems:"center", gap:18, pointerEvents:"none"}}>
-          <button onClick={()=>setPreviewWave(w=>w>1?w-1:4)} style={navBtn} aria-label="Previous">◀</button>
+          <button onClick={()=>setPreviewWave(w=>w>1?w-1:WAVES.length+1)} style={navBtn} aria-label="Previous">◀</button>
           <div style={{color:"#caa24a", fontWeight:"bold", letterSpacing:2, fontSize:14, textShadow:"0 1px 3px #000"}}>
-            PREVIEW — {previewWave<=3 ? `WAVE ${previewWave}` : "BOSS"}
+            PREVIEW — {previewWave<=WAVES.length ? `WAVE ${previewWave}` : "BOSS"}
           </div>
-          <button onClick={()=>setPreviewWave(w=>w<4?w+1:1)} style={navBtn} aria-label="Next">▶</button>
+          <button onClick={()=>setPreviewWave(w=>w<=WAVES.length?w+1:1)} style={navBtn} aria-label="Next">▶</button>
         </div>
       )}
 

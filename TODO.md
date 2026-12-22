@@ -4,10 +4,43 @@ Open work, newest first. Tick items as they land.
 
 ---
 
-## [x] 1. End screens — `PLAY AGAIN?` with YES / NO — **built, uncommitted**
+## [x] 5. Third ship and lettering — **built**
+
+- [x] **The gunship is now the Quad**, a four-rotor drone whose rotors turn. Same hits,
+      points and firing rate; difficulty measured the same before and after. Turned down:
+      Trident, Crossbow, Dreadnought and Halo.
+- [x] **The lettering is now Coin-op**, a chunky arcade alphabet drawn for this game, with
+      brighter labels. It replaces Public Pixel, whose W was only three pixels away from an
+      H. Not picked: Chrome, Vector, Turbo and Mainframe. Turned down for not being retro
+      enough: Jersey, Departure Mono, Geist Pixel, Tektur and Chakra Petch.
+
+---
+
+## [x] 4. Waves, boss beam, scoring, sound and bug fixes — **built**
+
+Design details and every number are in [GAME_DOC.md](GAME_DOC.md).
+
+- [x] **Waves 2 and 3 have their own formations** — a wedge and a ring — with two new
+      enemies, divers and gunships. Wave 1 is unchanged.
+- [x] **Boss beam sweeps** instead of standing still, with arrows showing which way.
+- [x] **Scoring** — streak multiplier, double points mid-dive, win bonuses for speed and
+      hearts left, and a best score.
+- [x] **Difficulty** — phone and desktop now play at the same tempo; an enemy getting
+      past costs a heart instead of the run; the ship's hit area matches its shape.
+- [x] **Sounds** for hits, explosions, the beam, divers and losing a heart.
+- [x] **Bugs** — no shooting on sideways phones, blurry picture on sharp screens, a second
+      finger killing the controls, losing after beating the boss, an idle game replaying
+      itself forever, the boss stuck at a wall after a resize, a boss fight with 0 hearts.
+- [ ] **Play it for real on a phone and a desktop.** The balance was tuned with scripted
+      players only. If it's off, turn `fireCD` in `WAVES` and `BEAM_COOL` first.
+
+---
+
+## [x] 1. End screens — `PLAY AGAIN?` with YES / NO — **built**
 
 **Decided:** YES is the default selection; NO returns to the title screen.
-Timing out on the countdown behaves as YES.
+Timing out on the countdown behaves as YES. *(Changed in item 4: it now returns to the
+title screen, because an unattended game kept replaying itself.)*
 
 Applies to **both** end screens: `GAME OVER` and `MISSION COMPLETE`.
 
@@ -35,7 +68,7 @@ pointer treatment from the `CONTINUE?` mock — pointer, not boxes.
 
 ---
 
-## [x] 2. Entry screen — retune the layout — **built, uncommitted**
+## [x] 2. Entry screen — retune the layout — **built**
 
 Move from the current vertically-centred stack to a three-zone layout.
 
@@ -84,7 +117,7 @@ pinned bottom.
 ## Recently done
 
 - [x] Boss HP bar no longer collides with the HUD wave label, and can't clip the
-      top edge — pinned to the HUD strip with its own backing panel. *(uncommitted)*
+      top edge — pinned to the HUD strip with its own backing panel.
 - [x] Simulation decoupled from display refresh rate (fixed-timestep loop).
 - [x] Sizing via `ResizeObserver`; a resize re-fits a live run instead of
       restarting it.
